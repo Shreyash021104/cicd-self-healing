@@ -71,3 +71,51 @@ def test_history_and_events_recorded(controller, store):
     assert "deployed" in statuses and "rolled_back" in statuses
     msgs = " ".join(e["message"] for e in store.recent_events())
     assert "smoke test" in msgs.lower()
+
+
+def test_proxy_backends_follow_the_live_set(controller):
+    assert controller.backends() == []
+    controller.deploy("v1")
+    v1 = controller.backends()
+    assert len(v1) == 3 and {v for v, _ in v1} == {"v1"}
+
+    controller.deploy("v2", broken_work=True)          # rolled back
+    assert controller.backends() == v1                 # traffic never moved
+
+    controller.deploy("v3")
+    assert {v for v, _ in controller.backends()} == {"v3"}
+    assert not set(controller.backends()) & set(v1)    # fresh ports for the new set
+
+
+def test_healing_takes_dead_replica_out_then_back_into_rotation(controller):
+    controller.deploy("v1")
+    dead_port = controller.pods[0].port
+    controller.pods[0].crash()
+    controller.monitor_once()
+    ports = [p for _, p in controller.backends()]
+    assert dead_port not in ports and len(ports) == 3
+
+
+def test_per_deploy_factory_and_replicas_only_stick_on_success(controller, store):
+    from app.controller import Controller
+    from app.pod import fake_pod_factory
+
+    made = []
+
+    def counting(version, port, bh=False, bw=False):
+        made.append(version)
+        return fake_pod_factory(version, port, bh, bw)
+
+    ctl = Controller(fake_pod_factory, store, replicas=3, readiness_timeout=0.2,
+                     readiness_interval=0.01, smoke_attempts=1)
+    ctl.deploy("v1")
+    r = ctl.deploy("v2", factory=counting, replicas=5, broken_work=True)
+    assert r["status"] == "rolled_back"
+    assert ctl.factory is fake_pod_factory and ctl.replicas == 3   # failed: old config kept
+
+    r = ctl.deploy("v3", factory=counting, replicas=2)
+    assert r["status"] == "deployed"
+    assert ctl.factory is counting and ctl.replicas == 2 and len(ctl.pods) == 2
+    ctl.pods[0].crash()
+    ctl.monitor_once()
+    assert made[-1] == "v3"                            # healing uses the new spec's factory
