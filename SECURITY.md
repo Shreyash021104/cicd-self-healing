@@ -1,0 +1,30 @@
+# Security Policy
+
+## Supported versions
+
+Only the latest release on `main` receives security fixes.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for security problems.
+
+Use GitHub's private reporting: the **Security** tab of this repository, then
+**Report a vulnerability**. If that button is not shown, contact the maintainer
+through the email on his GitHub profile ([@Shreyash021104](https://github.com/Shreyash021104)).
+
+You can expect an acknowledgement within 7 days. Please include the version or
+commit, steps to reproduce, and the impact you observed.
+
+## Security model (what to know before you run it)
+
+- The control plane (`/api/deploy`, `/api/crash`) starts and stops processes. It
+  binds to `127.0.0.1` by default. If you expose it on a network, set
+  `DEPLOY_API_TOKEN`; mutating endpoints then require `Authorization: Bearer <token>`.
+- The command that runs comes **only** from the `deploy.yaml` on disk. The API
+  accepts a version label (validated: letters, digits, `.`, `_`, `-`) and never a
+  command or environment variables, so an API caller cannot run arbitrary programs.
+- The traffic proxy forwards to replicas on `127.0.0.1` only. It caps request
+  bodies at 10 MB and strips hop-by-hop headers. Put TLS in front of it (a
+  reverse proxy such as Caddy or nginx) for internet traffic.
+- CI runs `pip-audit` on every PR and fails on known vulnerabilities; Dependabot
+  opens weekly update PRs.

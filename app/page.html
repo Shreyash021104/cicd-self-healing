@@ -30,6 +30,8 @@
   .badge{font-weight:700;font-size:10px;padding:2px 7px;border-radius:6px;text-transform:uppercase;}
   .s-deployed{color:var(--green);background:rgba(110,231,183,.14);} .s-rolled_back{color:var(--red);background:rgba(255,92,92,.14);} .s-deploying{color:var(--blue);background:rgba(79,140,255,.14);}
   #msg{margin-left:8px;color:var(--muted);font-size:13px;}
+  .mono{font-family:ui-monospace,monospace;}
+  .traffic{font-size:20px;font-weight:700;} .tok{color:var(--green);} .tfail{color:var(--red);margin-left:14px;}
 </style>
 </head>
 <body>
@@ -43,6 +45,14 @@
         <div class="sub">current version</div>
         <div class="health" id="health">—</div>
         <div class="bar" id="bar"></div>
+      </div>
+      <div class="panel">
+        <h2>Traffic proxy</h2>
+        <div class="sub">app <b id="appname">—</b>, users hit</div>
+        <div class="mono" id="proxy" style="font-size:15px;margin:4px 0 10px">—</div>
+        <div class="traffic"><span class="tok" id="tok">0</span> ok
+          <span class="tfail" id="tfail">0</span> failed</div>
+        <div class="sub">synthetic requests sent through the proxy since start</div>
       </div>
       <div class="panel">
         <h2>Actions</h2>
@@ -70,6 +80,9 @@ const esc = (s)=>(s==null?"":String(s)).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&
 async function refresh() {
   const s = await (await fetch("/api/status")).json();
   $("ver").textContent = s.status.version || "—";
+  $("appname").textContent = s.app;
+  $("proxy").textContent = s.proxy;
+  if (s.traffic) { $("tok").textContent = s.traffic.ok; $("tfail").textContent = s.traffic.failed; }
   $("health").textContent = `${s.status.healthy} / ${s.status.desired} replicas healthy`;
   $("health").style.color = (s.status.healthy===s.status.desired && s.status.version) ? "var(--green)" : "var(--amber)";
   let bar = ""; for (let i=0;i<s.status.desired;i++) bar += `<div class="rep ${i<s.status.healthy?'ok':'bad'}"></div>`;
@@ -78,16 +91,32 @@ async function refresh() {
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
   $("feed").innerHTML = s.events.map(e=>{
-    const cls = e.kind==="heal" ? "heal" : (/rolled back|FAILED|failed/.test(e.message) ? "rb" : (/succeeded|healthy/.test(e.message)?"ok":""));
+    const m = e.message;
+    const cls = e.kind==="heal" ? "heal"
+      : /^traffic through/.test(m) ? (/ 0 failed$/.test(m) ? "ok" : "rb")
+      : (/rolled back|FAILED|failed/.test(m) ? "rb" : (/succeeded|healthy/.test(m) ? "ok" : ""));
     const t = new Date(e.ts).toLocaleTimeString();
     return `<div class="ev ${cls}"><span class="t">${t}</span><span class="m">${esc(e.message)}</span></div>`;
   }).join("");
 }
 
+let token = "";   // kept in memory only, never written to storage
 async function act(url, body, label) {
   ["good","bad","crash"].forEach(id=>$(id).disabled=true);
   $("msg").textContent = label;
-  try { await fetch(url, {method:"POST", headers:{"content-type":"application/json"}, body: body?JSON.stringify(body):null}); }
+  try {
+    const send = () => {
+      const h = {"content-type":"application/json"};
+      if (token) h["authorization"] = "Bearer " + token;
+      return fetch(url, {method:"POST", headers:h, body: body?JSON.stringify(body):null});
+    };
+    let r = await send();
+    if (r.status === 401) {
+      token = prompt("This control plane needs its API token (DEPLOY_API_TOKEN):") || "";
+      if (token) r = await send();
+    }
+    if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.detail || ("request failed: " + r.status)); }
+  }
   finally { ["good","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
 }
 $("good").onclick = () => act("/api/deploy", {broken:false}, "deploying healthy build…");

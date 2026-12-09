@@ -17,6 +17,66 @@ restarts any replica that crashes at runtime. Paired with real GitHub Actions CI
 > local process "pods," so it runs anywhere without a cluster. The control logic is identical to
 > what a `Deployment` + `kubectl rollout undo` gives you; only the pod runtime differs.
 
+## Deploy your own app in 2 minutes
+
+Any HTTP server works: it has to listen on `$PORT` and answer a health path with 200.
+
+```yaml
+# deploy.yaml
+name: hello
+command: ["{python}", "app.py"]   # {port} and $PORT = this replica's port
+replicas: 2
+env: {GREETING: hello}
+health: {path: /health}           # readiness + liveness probe
+smoke:
+  - {path: /, expect_status: 200} # critical path, checked before traffic switches
+```
+
+```bash
+python -m app api --spec examples/hello/deploy.yaml   # dashboard :8097, your users hit :8098
+python -m app deploy --version "$(git rev-parse --short HEAD)"
+curl -i localhost:8098/            # x-served-by: <version>
+```
+
+Change your code or `deploy.yaml` and run `deploy` again. The spec is re-read on every
+deploy. If the new version fails readiness or the smoke test, the command exits `1`, the
+old version keeps serving, and nothing changed for users. Check a spec without deploying:
+`python -m app validate deploy.yaml`.
+
+## Zero downtime, measured
+
+The traffic proxy (`app/proxy.py`) is the one address users hit. It round-robins over the
+**live** replica set, and the controller swaps that set in a single step only after the
+new version is ready and smoke-tested. Retired replicas get `DRAIN_SECONDS` (default 1)
+to finish in-flight requests. A refused connection is retried on another replica; a
+replica dying mid-response is retried only for GET/HEAD/OPTIONS, so a POST is never sent
+twice.
+
+`tests/test_zero_downtime.py` runs real processes behind the real proxy and sends
+`GET /work` back to back through a good upgrade, a broken release that is rolled back,
+and a crashed replica. Three local runs on 2026-12-09: **1,466 / 1,512 / 1,545 requests,
+0 failed**, and the broken version served 0 requests. As a control, a naive deploy that
+stops the old replicas first failed **392 of 665** requests in the same harness.
+
+The dashboard shows the same thing live: a probe sends a request through the proxy every
+250 ms and each deploy logs `traffic through the proxy during this deploy: N ok, 0 failed`.
+
+<p align="center"><img src="docs/dashboard.png" alt="Dashboard after a good upgrade, a rolled-back broken build and a self-healed crash, with 66 ok and 0 failed requests through the proxy" width="85%" /></p>
+
+## How it compares
+
+| | This project | [kamal-proxy](https://github.com/basecamp/kamal-proxy) | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) |
+|---|---|---|---|
+| Runs | local processes, no Docker needed | Docker containers via Kamal | Docker containers, Heroku-style git push |
+| Switch traffic when | all new replicas pass readiness **and** a smoke test on your critical paths | new instance answers its health check (`GET /up` by default) | checks pass; by default it waits 10 s per container |
+| Failed release | automatic rollback, old replicas never stopped | deploy exits non-zero, no switch | traffic moves only after checks pass |
+| Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
+| Audit trail + dashboard | Postgres history, live timeline | CLI | CLI |
+
+Kamal and Dokku are mature and production-proven; this project is small and single-host.
+Its niche is learning and small apps: you can read the whole rollout state machine in one
+file (`app/controller.py`) and see every decision on the dashboard.
+
 ## The problem this is built around
 
 "I set up GitHub Actions" is table stakes. What actually differentiates a deploy pipeline — and
@@ -86,7 +146,8 @@ subprocess timing — while the same code runs real processes in production.
 
 ## Verifying it yourself
 
-The state machine is tested with fake pods against a real Postgres (for the audit trail):
+The state machine is tested with fake pods against a real Postgres (for the audit trail),
+and the zero-downtime claim is tested with real processes behind the real proxy:
 
 ```bash
 python scripts/migrate.py
@@ -97,7 +158,9 @@ Tests cover: a **successful rollout**; a **readiness failure** rolling back whil
 version keeps serving untouched (zero downtime); a **smoke-test failure** rolling back a
 healthy-but-broken build; a good **rolling upgrade** switching versions and retiring old replicas;
 an **initial deploy failure** leaving nothing running; **self-healing** restarting a crashed
-replica back to full health; and that history/events are recorded.
+replica back to full health; that history/events are recorded; the **proxy** (round robin,
+failover, 502/503/413, header forwarding); **spec** validation; **API** auth and input
+checks; and the **end-to-end zero-downtime** run above.
 
 ## Running locally
 
@@ -107,8 +170,8 @@ Requires Python 3.11+ and PostgreSQL.
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python scripts/migrate.py
-python scripts/devrun.py            # control plane + dashboard
-open http://localhost:8097
+python scripts/devrun.py            # control plane + dashboard + traffic proxy (sample app)
+open http://localhost:8097          # dashboard; the sample app is served at :8098
 ```
 
 On the dashboard: **Deploy healthy build** (watch the rolling update), **Deploy broken build**
@@ -119,8 +182,10 @@ On the dashboard: **Deploy healthy build** (watch the rolling update), **Deploy 
 
 `.github/workflows/ci.yml` runs two jobs on every push/PR:
 
-- **build-test** — **enforced** lint (`ruff`, fails the build on violations), a compile check,
-  and the rollout/rollback/self-healing test suite against a Postgres service container.
+- **build-test** — **enforced** lint (`ruff`, fails the build on violations), a
+  **dependency audit** (`pip-audit`, fails on known vulnerabilities), a compile check, and the
+  full test suite (including the end-to-end zero-downtime test) against a Postgres service
+  container. The workflow token is read-only by default.
 - **docker** — builds the deployable artifact from a **multi-stage `Dockerfile`** and, on pushes
   to `main`, publishes it to the **GitHub Container Registry** (`ghcr.io/<repo>:latest` and
   `:<sha>`), with layer caching. PRs build the image (validating the Dockerfile) without pushing.
@@ -134,12 +199,20 @@ simulated (for lack of a cluster) is the *deploy target* — handled by the cont
   the remaining step is a `Deployment` (rolling `maxSurge`/`maxUnavailable`, readiness/liveness
   probes) plus a CI job running `kubectl rollout status` + `kubectl rollout undo` on a failed
   smoke test — which is exactly the controller's logic, expressed against a real cluster.
-- **Canary / blue-green**: shift a small % of traffic to the new version first and watch error
+- **Canary**: the proxy now makes this possible; shift a small % of traffic to the new version first and watch error
   rate before full rollout (a stretch the current all-or-nothing rollout doesn't do).
 - **Deploy-correlated observability**: Prometheus + Grafana to answer "did error rate spike right
   after this deploy?" — pair it with the observability pipeline (Project 6).
 - **Progressive delivery with metrics gates** (Argo Rollouts / Flagger style) so rollback triggers
   on real SLO breaches, not just a synthetic smoke test.
+
+## Configuration
+
+All settings are environment variables (see `.env.example`): `DATABASE_URL`, `API_PORT`
+(8097), `PROXY_PORT` (8098), `DEPLOY_SPEC`, `DRAIN_SECONDS`, `READINESS_TIMEOUT`,
+`SMOKE_ATTEMPTS`, `LIVENESS_INTERVAL`, `TRAFFIC_PROBE_INTERVAL`, and `DEPLOY_API_TOKEN`.
+If you expose the control plane beyond localhost, set `DEPLOY_API_TOKEN`; see
+[SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -1,34 +1,110 @@
 """Entrypoint:
 
-    python -m app api        # control-plane API + dashboard (runs the controller)
-    python -m app migrate    # create schema
+    python -m app api [--spec deploy.yaml]   # control plane + dashboard + traffic proxy
+    python -m app deploy [--version V]       # ask a running control plane to roll out
+    python -m app validate deploy.yaml       # check a spec file without deploying
+    python -m app migrate                    # create schema
 """
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import sys
 
-from .config import cfg
+
+def _serve():
+    import asyncio
+
+    import uvicorn
+
+    from .api import app as control_app
+    from .api import backends
+    from .config import cfg
+    from .proxy import make_proxy
+
+    control = uvicorn.Server(uvicorn.Config(control_app, host=cfg.api_host, port=cfg.api_port,
+                                            log_level="warning"))
+    proxy = uvicorn.Server(uvicorn.Config(make_proxy(backends), host=cfg.proxy_host,
+                                          port=cfg.proxy_port, log_level="warning"))
+    print(f"dashboard + API  -> http://{cfg.api_host}:{cfg.api_port}")
+    print(f"your users hit   -> http://{cfg.proxy_host}:{cfg.proxy_port}  (traffic proxy)")
+
+    async def both():
+        await asyncio.gather(control.serve(), proxy.serve())
+
+    asyncio.run(both())
 
 
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-    cmd = sys.argv[1]
-    if cmd == "api":
-        import uvicorn
-        uvicorn.run("app.api:app", host=cfg.api_host, port=cfg.api_port, log_level="warning")
-    elif cmd == "migrate":
-        from .db import Store
-        store = Store(cfg.database_url)
-        store.migrate()
-        store.close()
-        print("schema applied")
-    else:
-        print(f"unknown command: {cmd}")
-        print(__doc__)
-        sys.exit(1)
+def _deploy(args) -> int:
+    import httpx
+
+    from .config import cfg
+    url = args.url or f"http://{cfg.api_host}:{cfg.api_port}"
+    headers = {"Authorization": f"Bearer {cfg.api_token}"} if cfg.api_token else {}
+    body = {"version": args.version} if args.version else {}
+    try:
+        r = httpx.post(f"{url}/api/deploy", json=body, headers=headers, timeout=args.timeout)
+    except httpx.HTTPError as e:
+        print(f"cannot reach control plane at {url}: {e}", file=sys.stderr)
+        return 2
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"detail": r.text}
+    if r.status_code != 200:
+        print(f"deploy request failed ({r.status_code}): {data.get('detail', data)}",
+              file=sys.stderr)
+        return 2
+    print(json.dumps(data, indent=2, default=str))
+    # Non-zero exit on rollback, so a CI job running this step fails visibly.
+    return 0 if data.get("status") == "deployed" else 1
+
+
+def _validate(path: str) -> int:
+    from .spec import SpecError, load_spec
+    try:
+        spec = load_spec(path)
+    except SpecError as e:
+        print(f"invalid: {e}", file=sys.stderr)
+        return 1
+    print(f"ok: {spec.name}, {spec.replicas} replicas, command {spec.argv(0)[0]!r}, "
+          f"health {spec.health.path}, smoke {[p.path for p in spec.smoke_probes()]}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m app", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("api", help="run control plane, dashboard and traffic proxy")
+    a.add_argument("--spec", help="deploy.yaml describing your app (default: sample service)")
+    d = sub.add_parser("deploy", help="roll out a new version via a running control plane")
+    d.add_argument("--version", help="release label, e.g. a git sha (default: v1, v2, ...)")
+    d.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
+    d.add_argument("--timeout", type=float, default=120)
+    v = sub.add_parser("validate", help="check a deploy.yaml without deploying")
+    v.add_argument("spec")
+    sub.add_parser("migrate", help="create the database schema")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "api":
+        if args.spec:
+            os.environ["DEPLOY_SPEC"] = os.path.abspath(args.spec)   # read by app.config
+        _serve()
+        return 0
+    if args.cmd == "deploy":
+        return _deploy(args)
+    if args.cmd == "validate":
+        return _validate(args.spec)
+    from .config import cfg
+    from .db import Store
+    store = Store(cfg.database_url)
+    store.migrate()
+    store.close()
+    print("schema applied")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,0 +1,14 @@
+# Deployment spec for examples/hello. Run it with:
+#   python -m app api --spec examples/hello/deploy.yaml
+# then, after any change to the app or this file:
+#   python -m app deploy --version my-change
+name: hello
+command: ["{python}", "app.py"]   # {python} = the controller's interpreter, {port} = replica port
+replicas: 2
+env:
+  GREETING: hello
+health:
+  path: /health          # readiness + liveness probe
+smoke:
+  - path: /              # the critical path; must answer 200 before traffic switches
+    expect_status: 200
