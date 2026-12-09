@@ -1,0 +1,127 @@
+"""Deployment spec: describes YOUR app so the controller can roll it out.
+
+A spec is a small YAML file (``deploy.yaml``). The controller re-reads it on
+every deploy, so changing the command, env or probe paths and deploying again
+rolls the change out with the same readiness -> smoke -> switch -> rollback
+safety as code changes.
+
+    name: hello
+    command: ["{python}", "examples/hello/app.py"]   # or a single string
+    replicas: 2
+    env: {GREETING: "hi"}
+    health: {path: /health}
+    smoke:
+      - {path: /, expect_status: 200}
+
+Each replica gets its own port: ``{port}`` in the command is replaced with it
+and it is also exported as ``$PORT``. ``{python}`` is replaced with the Python
+interpreter running the controller. No spec given -> the built-in sample
+service (``app/service.py``) is deployed, which is what the demo uses.
+"""
+from __future__ import annotations
+
+import shlex
+import sys
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class SpecError(ValueError):
+    """The spec file is missing or invalid. The message is safe to show users."""
+
+
+class Probe(BaseModel):
+    path: str = "/health"
+    expect_status: int = Field(200, ge=100, le=599)
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v: str) -> str:
+        if not v.startswith("/") or "://" in v or any(c.isspace() for c in v):
+            raise ValueError("probe path must be a URL path starting with '/'")
+        return v
+
+
+class Spec(BaseModel):
+    name: str = Field("app", min_length=1, max_length=64)
+    command: list[str]
+    cwd: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    replicas: int = Field(3, ge=1, le=32)
+    health: Probe = Field(default_factory=Probe)
+    # Critical-path checks run against every new replica after all are ready.
+    # Empty -> the health probe doubles as the smoke test.
+    smoke: list[Probe] = Field(default_factory=list)
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def _command(cls, v):
+        if isinstance(v, str):
+            v = shlex.split(v)
+        if not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v):
+            raise ValueError("command must be a non-empty string or list of strings")
+        return v
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _env(cls, v):
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("env must be a mapping of NAME: value")
+        # YAML turns `PORT: 80` into an int; env values must be strings.
+        return {str(k): "" if val is None else str(val) for k, val in v.items()}
+
+    def smoke_probes(self) -> list[Probe]:
+        return self.smoke or [self.health]
+
+    def argv(self, port: int) -> list[str]:
+        return [a.replace("{port}", str(port)).replace("{python}", sys.executable)
+                for a in self.command]
+
+    def workdir(self, base: Path) -> str:
+        if not self.cwd:
+            return str(base)
+        p = Path(self.cwd)
+        return str(p if p.is_absolute() else (base / p).resolve())
+
+
+def default_spec(replicas: int = 3) -> Spec:
+    """The built-in sample service: what the demo dashboard deploys."""
+    return Spec(
+        name="sample-service",
+        command=["{python}", "-m", "uvicorn", "app.service:app", "--host", "127.0.0.1",
+                 "--port", "{port}", "--log-level", "error"],
+        cwd=str(ROOT), replicas=replicas,
+        health=Probe(path="/health"), smoke=[Probe(path="/work")],
+    )
+
+
+def parse_spec(text: str, source: str = "spec") -> Spec:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise SpecError(f"{source}: not valid YAML ({e.__class__.__name__})") from None
+    if not isinstance(data, dict):
+        raise SpecError(f"{source}: expected a YAML mapping at the top level")
+    try:
+        return Spec.model_validate(data)
+    except ValidationError as e:
+        problems = "; ".join(
+            f"{'.'.join(str(p) for p in err['loc']) or 'spec'}: {err['msg']}" for err in e.errors())
+        raise SpecError(f"{source}: {problems}") from None
+
+
+def load_spec(path: str | Path) -> Spec:
+    p = Path(path)
+    try:
+        text = p.read_text()
+    except OSError as e:
+        raise SpecError(f"cannot read spec {p}: {e.strerror}") from None
+    spec = parse_spec(text, str(p))
+    # Commands (and a relative cwd) resolve from the spec file's folder, like docker-compose.
+    return spec.model_copy(update={"cwd": spec.workdir(p.resolve().parent)})
