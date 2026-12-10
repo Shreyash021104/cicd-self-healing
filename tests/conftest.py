@@ -2,13 +2,13 @@ import pytest
 
 from app.config import cfg
 from app.controller import Controller
-from app.db import Store
+from app.db import open_store
 from app.pod import fake_pod_factory
 
 
 @pytest.fixture(scope="session")
 def store():
-    s = Store(cfg.database_url)
+    s = open_store(cfg.database_url)
     s.migrate()
     yield s
     s.close()
@@ -16,9 +16,7 @@ def store():
 
 @pytest.fixture(autouse=True)
 def _clean(store):
-    with store.pool.connection() as conn:
-        conn.execute("DELETE FROM events")
-        conn.execute("DELETE FROM deployments")
+    store.reset()
     yield
 
 
