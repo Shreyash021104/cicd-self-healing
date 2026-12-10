@@ -8,13 +8,13 @@
 # Stage 1 installs dependencies; stage 2 is a slim runtime without build tooling.
 
 # ── Stage 1: build/install dependencies ────────────────────────────────────
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # ── Stage 2: slim runtime ──────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM python:3.13-slim
 WORKDIR /app
 COPY --from=builder /install /usr/local
 COPY app ./app
