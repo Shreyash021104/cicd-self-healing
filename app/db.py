@@ -1,18 +1,29 @@
-"""Postgres store for deployment history and rollout events — the audit trail the
-dashboard reads and that proves what happened (deployed vs rolled back, and why)."""
+"""Store for deployment history, rollout events and the live replica set: the audit
+trail the dashboard reads, and the memory a restarted control plane uses to bring
+your app back.
+
+Two backends behind one interface, picked from ``DATABASE_URL``:
+
+  sqlite:///relative/path.db  or  sqlite:////absolute/path.db   (default, zero setup)
+  postgres://user:pass@host:5432/dbname                         (shared or managed DB)
+
+Queries are written once with ``%s`` placeholders; the SQLite backend rewrites
+them to ``?``. Both backends support ``RETURNING`` (SQLite 3.35+).
+"""
 from __future__ import annotations
 
+import json
+import sqlite3
+import threading
+from pathlib import Path
 from typing import Optional
 
-from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
-
-SCHEMA = """
+PG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS deployments (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   version    text NOT NULL,
   strategy   text NOT NULL DEFAULT 'rolling',
-  status     text NOT NULL DEFAULT 'deploying',  -- deploying | deployed | rolled_back
+  status     text NOT NULL DEFAULT 'deploying',  -- deploying | deployed | rolled_back | interrupted
   note       text,
   started_at  timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz
@@ -20,15 +31,118 @@ CREATE TABLE IF NOT EXISTS deployments (
 CREATE TABLE IF NOT EXISTS events (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   deploy_id  bigint REFERENCES deployments(id) ON DELETE CASCADE,
-  kind       text NOT NULL DEFAULT 'rollout',    -- rollout | heal
+  kind       text NOT NULL DEFAULT 'rollout',    -- rollout | heal | restore
   message    text NOT NULL,
   ts         timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS live_replicas (
+  slot       integer PRIMARY KEY,
+  version    text NOT NULL,
+  port       integer NOT NULL,
+  pid        integer,
+  argv       text NOT NULL DEFAULT '[]'
+);
+"""
+
+_NOW = "(strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+SQLITE_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS deployments (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  version     TEXT NOT NULL,
+  strategy    TEXT NOT NULL DEFAULT 'rolling',
+  status      TEXT NOT NULL DEFAULT 'deploying',
+  note        TEXT,
+  started_at  TEXT NOT NULL DEFAULT {_NOW},
+  finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  deploy_id  INTEGER REFERENCES deployments(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL DEFAULT 'rollout',
+  message    TEXT NOT NULL,
+  ts         TEXT NOT NULL DEFAULT {_NOW}
+);
+CREATE TABLE IF NOT EXISTS live_replicas (
+  slot       INTEGER PRIMARY KEY,
+  version    TEXT NOT NULL,
+  port       INTEGER NOT NULL,
+  pid        INTEGER,
+  argv       TEXT NOT NULL DEFAULT '[]'
 );
 """
 
 
-class Store:
+class _BaseStore:
+    """Shared queries. Subclasses provide ``_run(sql, params, fetch)`` and ``_script``."""
+
+    backend = "base"
+
+    # -- backend hooks ------------------------------------------------------
+    def _run(self, sql: str, params: tuple = (), fetch: str = ""):   # pragma: no cover
+        raise NotImplementedError
+
+    def close(self):   # pragma: no cover
+        pass
+
+    # -- deployments & events ----------------------------------------------
+    def start_deploy(self, version: str, strategy: str) -> int:
+        return self._run("INSERT INTO deployments (version, strategy) VALUES (%s,%s) RETURNING id",
+                         (version, strategy), "one")["id"]
+
+    def event(self, deploy_id: Optional[int], message: str, kind: str = "rollout"):
+        self._run("INSERT INTO events (deploy_id, kind, message) VALUES (%s,%s,%s)",
+                  (deploy_id, kind, message))
+
+    def finish_deploy(self, deploy_id: int, status: str, note: str) -> dict:
+        return self._run(
+            f"UPDATE deployments SET status=%s, note=%s, finished_at={self._now} "
+            "WHERE id=%s RETURNING *", (status, note, deploy_id), "one")
+
+    def history(self, limit: int = 20) -> list[dict]:
+        return self._run("SELECT * FROM deployments ORDER BY id DESC LIMIT %s", (limit,), "all")
+
+    def recent_events(self, limit: int = 40) -> list[dict]:
+        return self._run(
+            """SELECT e.*, d.version FROM events e
+               LEFT JOIN deployments d ON d.id = e.deploy_id
+               ORDER BY e.id DESC LIMIT %s""", (limit,), "all")
+
+    def last_deployed(self) -> Optional[dict]:
+        """The most recent deploy that succeeded: what should be serving right now."""
+        return self._run("SELECT * FROM deployments WHERE status='deployed' "
+                         "ORDER BY id DESC LIMIT 1", (), "one")
+
+    def mark_interrupted(self) -> int:
+        """Deploys still 'deploying' at boot were cut off by a control-plane restart."""
+        rows = self._run(
+            f"UPDATE deployments SET status='interrupted', finished_at={self._now}, "
+            "note='control plane restarted mid-deploy' WHERE status='deploying' RETURNING id",
+            (), "all")
+        return len(rows)
+
+    # -- live replica set ---------------------------------------------------
+    def save_live(self, replicas: list[dict]):
+        """Replace the recorded live set: [{version, port, pid, argv}, ...]."""
+        self._replace_live([(i, r["version"], r["port"], r.get("pid"), json.dumps(r.get("argv") or []))
+                            for i, r in enumerate(replicas)])
+
+    def live(self) -> list[dict]:
+        rows = self._run("SELECT * FROM live_replicas ORDER BY slot", (), "all")
+        return [{**r, "argv": json.loads(r["argv"] or "[]")} for r in rows]
+
+    def reset(self):
+        """Delete all data (tests and `python -m app reset`)."""
+        for table in ("live_replicas", "events", "deployments"):
+            self._run(f"DELETE FROM {table}")
+
+
+class PostgresStore(_BaseStore):
+    backend = "postgres"
+    _now = "now()"
+
     def __init__(self, database_url: str):
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
         conninfo = database_url.replace("postgres://", "postgresql://", 1)
         self.pool = ConnectionPool(conninfo, min_size=1, max_size=6, open=True,
                                    kwargs={"row_factory": dict_row})
@@ -38,33 +152,84 @@ class Store:
 
     def migrate(self):
         with self.pool.connection() as conn:
-            conn.execute(SCHEMA)
+            conn.execute(PG_SCHEMA)
 
-    def start_deploy(self, version: str, strategy: str) -> int:
+    def _run(self, sql, params=(), fetch=""):
         with self.pool.connection() as conn:
-            return conn.execute(
-                "INSERT INTO deployments (version, strategy) VALUES (%s,%s) RETURNING id",
-                (version, strategy)).fetchone()["id"]
+            cur = conn.execute(sql, params)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return None
 
-    def event(self, deploy_id: Optional[int], message: str, kind: str = "rollout"):
-        with self.pool.connection() as conn:
-            conn.execute("INSERT INTO events (deploy_id, kind, message) VALUES (%s,%s,%s)",
-                         (deploy_id, kind, message))
+    def _replace_live(self, rows):
+        with self.pool.connection() as conn, conn.transaction():
+            conn.execute("DELETE FROM live_replicas")
+            for row in rows:
+                conn.execute("INSERT INTO live_replicas (slot, version, port, pid, argv) "
+                             "VALUES (%s,%s,%s,%s,%s)", row)
 
-    def finish_deploy(self, deploy_id: int, status: str, note: str) -> dict:
-        with self.pool.connection() as conn:
-            return conn.execute(
-                """UPDATE deployments SET status=%s, note=%s, finished_at=now()
-                   WHERE id=%s RETURNING *""", (status, note, deploy_id)).fetchone()
 
-    def history(self, limit: int = 20) -> list[dict]:
-        with self.pool.connection() as conn:
-            return conn.execute(
-                "SELECT * FROM deployments ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
+class SqliteStore(_BaseStore):
+    """One connection guarded by a lock: the control plane writes a handful of rows
+    per deploy, so this is plenty, and it needs no server."""
 
-    def recent_events(self, limit: int = 40) -> list[dict]:
-        with self.pool.connection() as conn:
-            return conn.execute(
-                """SELECT e.*, d.version FROM events e
-                   LEFT JOIN deployments d ON d.id = e.deploy_id
-                   ORDER BY e.id DESC LIMIT %s""", (limit,)).fetchall()
+    backend = "sqlite"
+    _now = _NOW
+
+    def __init__(self, database_url: str):
+        path = database_url[len("sqlite:///"):] or ":memory:"
+        if path != ":memory:":
+            Path(path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._lock = threading.Lock()
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None,
+                                    timeout=10)
+        self.conn.row_factory = lambda cur, row: {d[0]: v for d, v in zip(cur.description, row)}
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        if path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+
+    def close(self):
+        with self._lock:
+            self.conn.close()
+
+    def migrate(self):
+        with self._lock:
+            self.conn.executescript(SQLITE_SCHEMA)
+
+    def _run(self, sql, params=(), fetch=""):
+        with self._lock:
+            cur = self.conn.execute(sql.replace("%s", "?"), params)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return None
+
+    def _replace_live(self, rows):
+        with self._lock:
+            self.conn.execute("BEGIN")
+            try:
+                self.conn.execute("DELETE FROM live_replicas")
+                self.conn.executemany("INSERT INTO live_replicas (slot, version, port, pid, argv) "
+                                      "VALUES (?,?,?,?,?)", rows)
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+
+def open_store(database_url: str) -> _BaseStore:
+    if database_url.startswith("sqlite:"):
+        if not database_url.startswith("sqlite:///"):
+            raise ValueError("SQLite URLs look like sqlite:///relative.db or sqlite:////abs/path.db")
+        return SqliteStore(database_url)
+    if database_url.startswith(("postgres://", "postgresql://")):
+        return PostgresStore(database_url)
+    raise ValueError("DATABASE_URL must start with sqlite:/// or postgres://")
+
+
+# Backwards-compatible name used by older scripts and tests.
+Store = open_store

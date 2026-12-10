@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+# Zero-setup default: a SQLite file next to the code. Set a postgres:// URL to use Postgres.
+DEFAULT_DB = f"sqlite:///{ROOT / '.data' / 'deploy.db'}"
 
 
 @dataclass(frozen=True)
 class Config:
-    database_url: str = os.getenv("DATABASE_URL", "postgres://localhost:5432/deploydb")
+    database_url: str = os.getenv("DATABASE_URL", DEFAULT_DB)
     api_host: str = os.getenv("API_HOST", "127.0.0.1")
     api_port: int = int(os.getenv("API_PORT", "8097"))
 
@@ -34,6 +39,10 @@ class Config:
 
     # Seconds between synthetic requests sent through the proxy (0 disables the probe).
     traffic_probe_interval: float = float(os.getenv("TRAFFIC_PROBE_INTERVAL", "0.25"))
+
+    # On start, bring back what was serving before a restart: adopt replicas that are
+    # still running, or redeploy the last good version if they are gone.
+    restore_on_boot: bool = os.getenv("RESTORE_ON_BOOT", "1").lower() not in ("0", "false", "no", "")
 
     # Liveness monitor
     liveness_interval: float = float(os.getenv("LIVENESS_INTERVAL", "2"))

@@ -18,20 +18,25 @@ immutable tuple swapped in one assignment, so the proxy never blocks on the
 controller lock and never sees a half-switched set. After a successful switch,
 old replicas get ``drain_seconds`` to finish in-flight requests before they are
 stopped.
+
+Restarts: every time the live set changes it is written to the store (version,
+port, pid, argv per replica). ``restore()`` runs when the control plane starts:
+replicas that are still running and provably ours are adopted without a restart;
+if some or all are gone, the last good version is redeployed with the normal
+readiness -> smoke -> switch safety, while any adopted replicas keep serving.
 """
 from __future__ import annotations
 
 import threading
 import time
 
-from .db import Store
-from .pod import Pod
+from .pod import Pod, port_is_free
 
 
 class Controller:
-    def __init__(self, factory, store: Store, replicas: int = 3, base_port: int = 9200,
+    def __init__(self, factory, store, replicas: int = 3, base_port: int = 9200,
                  readiness_timeout: float = 8, readiness_interval: float = 0.3,
-                 smoke_attempts: int = 3, drain_seconds: float = 0.0):
+                 smoke_attempts: int = 3, drain_seconds: float = 0.0, adopter=None):
         self.factory = factory
         self.store = store
         self.replicas = replicas
@@ -39,6 +44,8 @@ class Controller:
         self.readiness_interval = readiness_interval
         self.smoke_attempts = smoke_attempts
         self.drain_seconds = drain_seconds
+        # adopter(record) -> Pod | None: re-attach to a replica a previous run started.
+        self.adopter = adopter
 
         self.current_version: str | None = None
         self.current_flags: tuple[bool, bool] = (False, False)
@@ -48,8 +55,14 @@ class Controller:
         self.lock = threading.RLock()
 
     def _alloc_port(self) -> int:
-        self._port += 1
-        return self._port
+        # Skip ports something else is listening on (for example a replica left over
+        # from a control plane that was killed). Otherwise the new replica would fail
+        # to bind while the leftover passed its readiness probe for it.
+        for _ in range(1000):
+            self._port += 1
+            if port_is_free(self._port):
+                return self._port
+        raise RuntimeError("no free port found for a new replica")
 
     def backends(self) -> list[tuple[str, int]]:
         """Lock-free snapshot of the live set as (version, port) pairs."""
@@ -57,6 +70,13 @@ class Controller:
 
     def _publish(self):
         self._live = tuple((p.version, p.port) for p in self.pods)
+        try:
+            self.store.save_live([{"version": p.version, "port": p.port,
+                                   "pid": getattr(p, "pid", None),
+                                   "argv": list(getattr(p, "argv", []) or [])}
+                                  for p in self.pods])
+        except Exception:  # noqa: BLE001  (bookkeeping must never break a switch)
+            pass
 
     def _wait_ready(self, pod: Pod) -> bool:
         deadline = time.time() + self.readiness_timeout
@@ -132,6 +152,49 @@ class Controller:
         kept = self.current_version or "nothing (initial deploy)"
         self.store.event(dep_id, f"rolled back — still serving {kept}")
         return self.store.finish_deploy(dep_id, "rolled_back", reason)
+
+    # ── Restart safety: bring back what was serving before ─────────────────
+    def restore(self) -> dict:
+        """Called once when the control plane starts. Returns what happened:
+        {"action": "none" | "adopted" | "redeployed" | "failed", ...}."""
+        interrupted = self.store.mark_interrupted()
+        if interrupted:
+            self.store.event(None, f"{interrupted} deploy(s) were interrupted by a restart",
+                             kind="restore")
+        last = self.store.last_deployed()
+        if not last:
+            return {"action": "none"}
+        version = last["version"]
+        records = [r for r in self.store.live() if r["version"] == version]
+
+        adopted: list[Pod] = []
+        if self.adopter:
+            for r in records:
+                pod = self.adopter(r)
+                if pod is not None:
+                    adopted.append(pod)
+
+        with self.lock:
+            if adopted:
+                self.pods = adopted
+                self.current_version = version
+                self._port = max([self._port] + [p.port for p in adopted])
+                self._publish()
+
+        if adopted and len(adopted) >= self.replicas:
+            self.store.event(last["id"], f"control plane restarted: adopted {len(adopted)} "
+                             f"running replica(s) of {version}, no restart needed",
+                             kind="restore")
+            return {"action": "adopted", "version": version, "replicas": len(adopted)}
+
+        why = (f"only {len(adopted)} of {self.replicas} replica(s) still running"
+               if adopted else "no replicas still running")
+        self.store.event(last["id"], f"control plane restarted: {why}; redeploying {version}",
+                         kind="restore")
+        result = self.deploy(version, strategy="restore")
+        if result["status"] == "deployed":
+            return {"action": "redeployed", "version": version, "deploy_id": result["id"]}
+        return {"action": "failed", "version": version, "note": result.get("note")}
 
     # ── Self-healing: replace pods that die at runtime ─────────────────────
     def monitor_once(self) -> int:
