@@ -1,0 +1,28 @@
+# One-command quick start. No database server, no API keys.
+#
+#   docker compose up --build
+#   open http://localhost:8097      # dashboard: click "Deploy healthy build"
+#   curl localhost:8098/work        # your users' URL (the traffic proxy)
+#
+# Deploy history and the live-replica record live in the "deploy-data" volume, so
+# `docker compose restart` brings the last good version back on its own.
+#
+# Deploy your own app instead of the sample: mount its folder and point
+# DEPLOY_SPEC at its deploy.yaml, for example
+#   DEPLOY_SPEC=/app/examples/hello/deploy.yaml docker compose up --build
+services:
+  deployer:
+    build: .
+    ports:
+      - "127.0.0.1:8097:8097"   # dashboard + control API: local only
+      - "127.0.0.1:8098:8098"   # traffic proxy: put Caddy/nginx with TLS in front for the internet
+    environment:
+      DEPLOY_SPEC: ${DEPLOY_SPEC:-}
+      DEPLOY_API_TOKEN: ${DEPLOY_API_TOKEN:-}
+    volumes:
+      - deploy-data:/data
+      # - ./myapp:/srv/myapp:ro    # then DEPLOY_SPEC=/srv/myapp/deploy.yaml
+    restart: unless-stopped
+
+volumes:
+  deploy-data:

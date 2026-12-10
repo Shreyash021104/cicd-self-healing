@@ -10,3 +10,5 @@ scripts/
 notes/
 *.md
 .env*
+.data/
+*.db*

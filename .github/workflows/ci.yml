@@ -61,8 +61,13 @@ jobs:
       - name: Create database + schema
         run: python scripts/migrate.py
 
-      - name: Test (state machine, traffic proxy, spec, API, end-to-end zero downtime)
+      - name: Test on Postgres (state machine, proxy, spec, API, restore, zero downtime)
         run: python -m pytest -q -rA
+
+      - name: Test on SQLite (the zero-setup default)
+        env:
+          DATABASE_URL: sqlite:///${{ runner.temp }}/deploy-test.db
+        run: python -m pytest -q
 
   docker:
     # Build the container image only after code + tests pass.
@@ -90,12 +95,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build (and push on main) the container image
+      # Build once into the local Docker engine and test it the way a new user runs it.
+      - name: Build the container image
         uses: docker/build-push-action@v6
         with:
           context: .
-          # PRs build only (validates the Dockerfile); pushes to main also publish.
-          push: ${{ github.event_name == 'push' }}
+          load: true
+          tags: cicd-self-healing:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Container smoke test (zero config, deploy, restart restores the app)
+        run: scripts/container_smoke.sh cicd-self-healing:test
+
+      - name: Publish the tested image to GHCR (main only)
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:${{ github.sha }}
