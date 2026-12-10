@@ -17,6 +17,19 @@ restarts any replica that crashes at runtime. Paired with real GitHub Actions CI
 > local process "pods," so it runs anywhere without a cluster. The control logic is identical to
 > what a `Deployment` + `kubectl rollout undo` gives you; only the pod runtime differs.
 
+## Quick start (one command, no database, no keys)
+
+```bash
+docker compose up --build        # or, without Docker:  pip install -r requirements.txt && python -m app api
+open http://localhost:8097       # dashboard: click "Deploy healthy build", then "Deploy broken build"
+curl localhost:8098/work         # the URL your users hit (the traffic proxy)
+```
+
+History is kept in SQLite (`.data/deploy.db`, or the `deploy-data` volume in Docker), so
+there is no database to install. Point `DATABASE_URL` at Postgres if you want a shared DB.
+Both ports are published on `127.0.0.1` only; see [SECURITY.md](SECURITY.md) before
+exposing them.
+
 ## Deploy your own app in 2 minutes
 
 Any HTTP server works: it has to listen on `$PORT` and answer a health path with 200.
@@ -63,6 +76,32 @@ The dashboard shows the same thing live: a probe sends a request through the pro
 
 <p align="center"><img src="docs/dashboard.png" alt="Dashboard after a good upgrade, a rolled-back broken build and a self-healed crash, with 66 ok and 0 failed requests through the proxy" width="85%" /></p>
 
+## Survives restarts of the deployer itself
+
+The deployer records the live replica set (version, port, pid, command) on every switch.
+When it starts again it brings your app back on its own:
+
+- **It was killed or crashed, your replicas kept running** (`kill -9`, an upgrade of the
+  deployer): it re-attaches to them without restarting anything. A replica is adopted only
+  if its pid still runs the exact command we started and it answers its health check, so
+  a reused pid is never touched.
+- **The replicas are gone too** (server reboot, `docker compose restart`, clean stop): it
+  redeploys the last good version with the usual readiness, smoke test and rollback.
+- **Some replicas survived:** they keep serving while the rest is redeployed.
+
+Measured locally on 2026-12-10 with the sample app, time from starting the deployer to
+the first 200 through the proxy: **0.39 to 0.44 s** when adopting (3 runs) and **1.38 to
+1.87 s** when redeploying (3 runs). Before this, users got 503 until someone deployed by
+hand. Turn it off with `RESTORE_ON_BOOT=0`.
+
+This also fixed a real bug: leftover replicas from a killed deployer held their ports, the
+next deploy reused those ports, and the leftovers answered the readiness probe for the new
+version, so a deploy could report `v2 deployed` while `v1` code served users. New
+replicas now only get ports nothing is listening on (`tests/test_restore.py` has the
+regression test).
+
+<p align="center"><img src="docs/restart.png" alt="Dashboard after the deployer was killed with kill -9 and restarted: it adopted 3 running replicas of v2 with no restart" width="85%" /></p>
+
 ## How it compares
 
 | | This project | [kamal-proxy](https://github.com/basecamp/kamal-proxy) | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) |
@@ -71,7 +110,8 @@ The dashboard shows the same thing live: a probe sends a request through the pro
 | Switch traffic when | all new replicas pass readiness **and** a smoke test on your critical paths | new instance answers its health check (`GET /up` by default) | checks pass; by default it waits 10 s per container |
 | Failed release | automatic rollback, old replicas never stopped | deploy exits non-zero, no switch | traffic moves only after checks pass |
 | Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
-| Audit trail + dashboard | Postgres history, live timeline | CLI | CLI |
+| Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
+| Audit trail + dashboard | SQLite (default) or Postgres history, live timeline | CLI | CLI |
 
 Kamal and Dokku are mature and production-proven; this project is small and single-host.
 Its niche is learning and small apps: you can read the whole rollout state machine in one
@@ -114,7 +154,8 @@ reduces real on-call pain — is what happens **after** the deploy:
 
 Each "replica" is a real subprocess running the sample service (`app/service.py`), which exposes
 `/health` (readiness/liveness) and `/work` (the critical path the smoke test hits). Rollout
-history and every event are recorded in Postgres and shown on a live dashboard.
+history, every event and the live replica set are recorded in SQLite (or Postgres) and shown
+on a live dashboard.
 
 ## The hardest decisions
 
@@ -146,12 +187,14 @@ subprocess timing — while the same code runs real processes in production.
 
 ## Verifying it yourself
 
-The state machine is tested with fake pods against a real Postgres (for the audit trail),
-and the zero-downtime claim is tested with real processes behind the real proxy:
+The state machine is tested with fake pods, the zero-downtime and restart claims with real
+processes behind the real proxy. CI runs the suite on both Postgres and SQLite, then builds
+the container and runs `scripts/container_smoke.sh` (start with no config, deploy, restart
+the container, check the app came back):
 
 ```bash
-python scripts/migrate.py
-python -m pytest -q
+python -m pytest -q                                   # SQLite, no setup
+DATABASE_URL=postgres://localhost/deploydb python scripts/migrate.py && python -m pytest -q
 ```
 
 Tests cover: a **successful rollout**; a **readiness failure** rolling back while the previous
@@ -160,16 +203,17 @@ healthy-but-broken build; a good **rolling upgrade** switching versions and reti
 an **initial deploy failure** leaving nothing running; **self-healing** restarting a crashed
 replica back to full health; that history/events are recorded; the **proxy** (round robin,
 failover, 502/503/413, header forwarding); **spec** validation; **API** auth and input
-checks; and the **end-to-end zero-downtime** run above.
+checks; **restart safety** (adopt, redeploy, partial survivors, failed restore, refusing
+processes that are not ours, the port-reuse regression); and the **end-to-end
+zero-downtime** run above.
 
 ## Running locally
 
-Requires Python 3.11+ and PostgreSQL.
+Requires Python 3.11+. No database server: SQLite is the default.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python scripts/migrate.py
 python scripts/devrun.py            # control plane + dashboard + traffic proxy (sample app)
 open http://localhost:8097          # dashboard; the sample app is served at :8098
 ```
@@ -184,11 +228,12 @@ On the dashboard: **Deploy healthy build** (watch the rolling update), **Deploy 
 
 - **build-test** — **enforced** lint (`ruff`, fails the build on violations), a
   **dependency audit** (`pip-audit`, fails on known vulnerabilities), a compile check, and the
-  full test suite (including the end-to-end zero-downtime test) against a Postgres service
-  container. The workflow token is read-only by default.
-- **docker** — builds the deployable artifact from a **multi-stage `Dockerfile`** and, on pushes
-  to `main`, publishes it to the **GitHub Container Registry** (`ghcr.io/<repo>:latest` and
-  `:<sha>`), with layer caching. PRs build the image (validating the Dockerfile) without pushing.
+  full test suite (including the end-to-end zero-downtime and restart tests) on a Postgres service
+  container and again on SQLite. The workflow token is read-only by default.
+- **docker** — builds the deployer image (control plane + proxy, non-root, SQLite in `/data`)
+  from a **multi-stage `Dockerfile`**, runs the container smoke test against it, and on pushes
+  to `main` publishes the tested image to the **GitHub Container Registry**
+  (`ghcr.io/<repo>:latest` and `:<sha>`), with layer caching.
 
 So the "build → test → package → publish" half of a real CI/CD pipeline is genuinely here; what's
 simulated (for lack of a cluster) is the *deploy target* — handled by the controller below.
@@ -208,7 +253,8 @@ simulated (for lack of a cluster) is the *deploy target* — handled by the cont
 
 ## Configuration
 
-All settings are environment variables (see `.env.example`): `DATABASE_URL`, `API_PORT`
+All settings are environment variables (see `.env.example`): `DATABASE_URL` (default
+SQLite at `.data/deploy.db`), `RESTORE_ON_BOOT` (1), `API_PORT`
 (8097), `PROXY_PORT` (8098), `DEPLOY_SPEC`, `DRAIN_SECONDS`, `READINESS_TIMEOUT`,
 `SMOKE_ATTEMPTS`, `LIVENESS_INTERVAL`, `TRAFFIC_PROBE_INTERVAL`, and `DEPLOY_API_TOKEN`.
 If you expose the control plane beyond localhost, set `DEPLOY_API_TOKEN`; see
