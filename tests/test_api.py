@@ -1,5 +1,6 @@
 """Control-plane API: auth, input validation and spec errors. Deploys use fake pods."""
 import dataclasses
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -58,3 +59,44 @@ def test_spec_is_reread_and_errors_are_reported(client_for, tmp_path):
         r = c.post("/api/deploy", json={})
         assert r.status_code == 400 and "command" in r.json()["detail"]
         assert c.get("/api/status").json()["status"]["replicas"] == 2   # old version untouched
+
+
+def test_status_reports_database_and_restore(client_for):
+    with client_for() as c:
+        s = c.get("/api/status").json()
+        assert s["database"] in ("sqlite", "postgres")
+        deadline = time.time() + 3
+        while s["restore"]["action"] == "pending" and time.time() < deadline:
+            time.sleep(0.05)
+            s = c.get("/api/status").json()
+        assert s["restore"]["action"] == "none"          # empty history: nothing to bring back
+
+
+def test_restart_brings_back_the_last_good_version(client_for):
+    with client_for() as c:
+        assert c.post("/api/deploy", json={"version": "keepme"}).json()["status"] == "deployed"
+    with client_for() as c:                              # the control plane restarts
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            s = c.get("/api/status").json()
+            if s["restore"]["action"] != "pending":
+                break
+            time.sleep(0.05)
+        assert s["restore"]["action"] == "redeployed"
+        assert s["status"]["version"] == "keepme"
+
+
+def test_restore_can_be_disabled(client_for):
+    with client_for() as c:
+        c.post("/api/deploy", json={"version": "a1"})
+    with client_for(restore_on_boot=False) as c:
+        s = c.get("/api/status").json()
+        assert s["restore"]["action"] == "disabled" and s["status"]["version"] is None
+
+
+@pytest.mark.parametrize("host,token,warns", [
+    ("127.0.0.1", "", False), ("localhost", "", False), ("::1", "", False),
+    ("0.0.0.0", "", True), ("192.168.1.5", "", True), ("0.0.0.0", "tok", False),
+])
+def test_exposure_warning(host, token, warns):
+    assert bool(api.exposure_warning(host, token)) is warns

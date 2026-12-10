@@ -4,6 +4,9 @@
     python -m app deploy [--version V]       # ask a running control plane to roll out
     python -m app validate deploy.yaml       # check a spec file without deploying
     python -m app migrate                    # create schema
+
+Storage: SQLite at .data/deploy.db by default (no setup). Set DATABASE_URL to a
+postgres:// URL to use Postgres instead.
 """
 from __future__ import annotations
 
@@ -98,11 +101,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "validate":
         return _validate(args.spec)
     from .config import cfg
-    from .db import Store
-    store = Store(cfg.database_url)
+    from .db import open_store
+    store = open_store(cfg.database_url)
     store.migrate()
     store.close()
-    print("schema applied")
+    print(f"schema applied ({store.backend})")
     return 0
 
 

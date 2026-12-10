@@ -23,6 +23,13 @@ commit, steps to reproduce, and the impact you observed.
 - The command that runs comes **only** from the `deploy.yaml` on disk. The API
   accepts a version label (validated: letters, digits, `.`, `_`, `-`) and never a
   command or environment variables, so an API caller cannot run arbitrary programs.
+- In the container both servers listen on `0.0.0.0` so Docker can publish them;
+  `compose.yaml` publishes them on `127.0.0.1` only. The deployer prints a warning at
+  start when the control API listens on a non-loopback address without a token. The
+  container runs as an unprivileged user (uid 10001).
+- On restart the deployer only re-attaches to (and may later stop) a recorded process if
+  its pid still runs the exact command it started and answers the health check on the
+  recorded port, so a pid reused by an unrelated process is never signalled.
 - The traffic proxy forwards to replicas on `127.0.0.1` only. It caps request
   bodies at 10 MB and strips hop-by-hop headers. Put TLS in front of it (a
   reverse proxy such as Caddy or nginx) for internet traffic.

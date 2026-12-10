@@ -45,6 +45,7 @@
         <div class="sub">current version</div>
         <div class="health" id="health">—</div>
         <div class="bar" id="bar"></div>
+        <div class="sub" id="restore" style="margin-top:8px"></div>
       </div>
       <div class="panel">
         <h2>Traffic proxy</h2>
@@ -87,12 +88,19 @@ async function refresh() {
   $("health").style.color = (s.status.healthy===s.status.desired && s.status.version) ? "var(--green)" : "var(--amber)";
   let bar = ""; for (let i=0;i<s.status.desired;i++) bar += `<div class="rep ${i<s.status.healthy?'ok':'bad'}"></div>`;
   $("bar").innerHTML = bar;
+  const r = s.restore || {}, rmsg = {
+    pending: "restoring the last good version after a restart…",
+    adopted: `after the last restart: adopted ${r.replicas} running replica(s) of ${r.version}, no restart needed`,
+    redeployed: `after the last restart: redeployed ${r.version}`,
+    failed: `restore after restart FAILED${r.version ? " for " + r.version : ""}: ${r.note || ""}`,
+  }[r.action];
+  $("restore").textContent = (rmsg ? rmsg + " · " : "") + `history stored in ${s.database || "?"}`;
   $("hist").innerHTML = s.history.map(h=>`<tr><td class="mono">${esc(h.version)}</td>
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
   $("feed").innerHTML = s.events.map(e=>{
     const m = e.message;
-    const cls = e.kind==="heal" ? "heal"
+    const cls = e.kind==="heal" || e.kind==="restore" ? "heal"
       : /^traffic through/.test(m) ? (/ 0 failed$/.test(m) ? "ok" : "rb")
       : (/rolled back|FAILED|failed/.test(m) ? "rb" : (/succeeded|healthy/.test(m) ? "ok" : ""));
     const t = new Date(e.ts).toLocaleTimeString();

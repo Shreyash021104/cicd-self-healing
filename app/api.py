@@ -4,7 +4,9 @@ self-healing in real time. The traffic proxy runs next to it (see app/__main__.p
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import re
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,18 +18,19 @@ from pydantic import BaseModel, Field
 
 from .config import cfg
 from .controller import Controller
-from .db import Store
-from .pod import real_pod_factory, spec_pod_factory
-from .spec import SpecError, load_spec
+from .db import open_store
+from .pod import adopt, real_pod_factory, spec_pod_factory
+from .spec import SpecError, default_spec, load_spec
 
 PAGE = (Path(__file__).parent / "page.html").read_text()
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-_store: Store | None = None
+_store = None
 _ctl: Controller | None = None
 _version_counter = {"n": 0}
 _app = {"name": "sample-service"}
 _monitor_stop = threading.Event()
+_restore: dict = {"action": "pending"}
 
 
 def _monitor_loop():
@@ -92,19 +95,64 @@ def backends() -> list[tuple[str, int]]:
     return _ctl.backends() if _ctl else []
 
 
+def _adopter():
+    """Re-attach to replicas of the current spec that survived a restart."""
+    try:
+        spec = load_spec(cfg.deploy_spec) if cfg.deploy_spec else default_spec()
+    except SpecError:
+        return None
+    return lambda record: adopt(spec, record)
+
+
+def _restore_in_background():
+    try:
+        _restore.update(_ctl.restore())
+    except Exception as e:  # noqa: BLE001
+        _restore.update({"action": "failed", "note": str(e)})
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def exposure_warning(host: str, token: str) -> str:
+    if token or _is_loopback(host):
+        return ""
+    return (f"WARNING: the control API listens on {host} without DEPLOY_API_TOKEN. Anyone who "
+            "can reach it can deploy and crash replicas. Publish it on 127.0.0.1 only "
+            "(compose.yaml does) or set DEPLOY_API_TOKEN.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _store, _ctl
     if cfg.deploy_spec:
         load_spec(cfg.deploy_spec)   # fail fast at startup on a broken spec
-    _store = Store(cfg.database_url)
+    warning = exposure_warning(cfg.api_host, cfg.api_token)
+    if warning:
+        print(warning, file=sys.stderr)
+    _store = open_store(cfg.database_url)
     _store.migrate()
+    last = _store.history(1)
+    _version_counter["n"] = last[0]["id"] if last else 0   # keep v1, v2, ... unique
     factory, replicas, _ = _spec_factory()
     _monitor_stop.clear()
     _ctl = Controller(factory, _store, replicas=replicas or cfg.replicas,
                       base_port=cfg.pod_base_port, readiness_timeout=cfg.readiness_timeout,
                       readiness_interval=cfg.readiness_interval,
-                      smoke_attempts=cfg.smoke_attempts, drain_seconds=cfg.drain_seconds)
+                      smoke_attempts=cfg.smoke_attempts, drain_seconds=cfg.drain_seconds,
+                      adopter=_adopter())
+    _restore.clear()
+    if cfg.restore_on_boot:
+        _restore["action"] = "pending"
+        threading.Thread(target=_restore_in_background, daemon=True).start()
+    else:
+        _restore["action"] = "disabled"
     t = threading.Thread(target=_monitor_loop, daemon=True)
     t.start()
     global _probe
@@ -183,6 +231,8 @@ def status():
             "app": _app["name"],
             "proxy": f"http://{cfg.proxy_host}:{cfg.proxy_port}",
             "auth": bool(cfg.api_token),
+            "database": _store.backend,
+            "restore": dict(_restore),
             "traffic": ({"ok": _probe.ok, "failed": _probe.failed,
                          "last_error": _probe.last_error} if _probe else None),
             "history": jsonable_encoder(_store.history(12)),

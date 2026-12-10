@@ -4,18 +4,22 @@ Thanks for your interest in improving Helm!
 
 ## Getting set up
 
-1. Install Python 3.11+ and PostgreSQL.
+1. Install Python 3.11+. No database server is needed (SQLite is the default).
 2. `python -m venv .venv && source .venv/bin/activate`
-3. `pip install -r requirements.txt pytest`
-4. `python scripts/migrate.py`
-5. `python scripts/devrun.py` and open http://localhost:8097
+3. `pip install -r requirements.txt pytest ruff`
+4. `python scripts/devrun.py` and open http://localhost:8097
+
+Or run everything in Docker: `docker compose up --build`.
 
 ## Before opening a pull request
 
-Run the full test suite — this is what CI runs (it needs Postgres for the audit trail):
+Run lint and the full test suite. CI runs the tests on SQLite and on Postgres:
 
 ```bash
-python -m pytest -q
+ruff check app scripts examples tests
+python -m pytest -q                                            # SQLite
+DATABASE_URL=postgres://localhost/deploydb python scripts/migrate.py \
+  && DATABASE_URL=postgres://localhost/deploydb python -m pytest -q   # if you touched app/db.py
 ```
 
 The rollout / rollback / self-healing state machine is the point of this project, so keep it
