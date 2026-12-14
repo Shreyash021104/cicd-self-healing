@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Canary releases**: `canary:` in `deploy.yaml` or `deploy --canary` sends a growing
+  slice of users (default steps 10% then 50%) to the new version after it passes the
+  smoke test. The proxy splits by a sticky `canary_bucket` cookie and counts requests and
+  errors per replica; the canary is rolled back if its error rate exceeds the stable
+  version's by more than `max_error_rate`, if a canary replica dies, or on
+  `python -m app canary abort`. `canary promote` skips the remaining steps. Dashboard
+  panel with the live split, both error rates and Promote/Abort buttons.
+- "Deploy flaky build" demo (1 in 3 requests fail; passes readiness and the smoke test).
+- Deployment history shows how each version was released (rolling, canary, restore).
+
+### Fixed
+- The proxy merged repeated response headers such as several `Set-Cookie` lines into one
+  comma-joined line, which broke cookies. They are now forwarded separately.
+
+### Changed
+- `python -m app deploy` waits up to 600 s by default (was 120 s), to cover canaries.
+- Only one deploy runs at a time; a deploy request during a canary gets HTTP 409.
 - **Restart-safe deployer**: the live replica set is recorded on every switch. On start
   the deployer adopts replicas that are still running (verified by pid, exact command and
   health check) or redeploys the last good version; partial survivors keep serving during
