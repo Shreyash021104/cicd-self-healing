@@ -9,7 +9,8 @@ leadership meeting (see `meetings/`). Written and maintained by Claude for Shrey
 Renaming is an open decision for Shreyash (see Open decisions).
 
 **Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, a smoke
-test on your critical path, automatic rollback, and self-healing, with a dashboard that shows
+test on your critical path, canary releases judged on real error rates, automatic rollback,
+and self-healing, with a dashboard that shows
 the number of failed requests (it should be 0).
 
 **Problem:** Small apps on a single server are usually deployed with "stop, pull, start",
@@ -24,6 +25,7 @@ server, and students who want to understand how rolling deploys actually work.
 |---|---|---|
 | [kamal-proxy](https://github.com/basecamp/kamal-proxy) (MIT) | "a tiny HTTP proxy, designed to make it easy to coordinate zero-downtime deployments"; health checks `GET /up` once per second, routes new traffic once healthy, waits for the old instance to drain | Needs Docker and Kamal; health check only. We add a smoke test on business paths, auto-rollback, runtime self-healing, and run plain processes. |
 | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting. |
+| [Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis) | Kubernetes progressive delivery; a failed analysis "causes the Rollout to abort, setting the canary weight back to zero" | Needs a cluster and a metrics provider. We do the same gate on one box with counters from our own proxy. |
 | [Helm](https://www.cncf.io/announcements/2020/04/30/cloud-native-computing-foundation-announces-helm-graduation/) + Kubernetes | Package manager and rollouts on a cluster | Requires a cluster. Also the source of our naming conflict. |
 
 ## Business model
@@ -39,32 +41,34 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
 
 ## Executive status
 
-| Seat | Status (2026-12-10) | Top risk |
+| Seat | Status (2026-12-14) | Top risk |
 |---|---|---|
-| CEO | Deploys survive deployer crashes and reboots; one-command start | No users yet; name conflict |
-| CPO | `docker compose up` or `python -m app api`, no database to install | No canary deploys yet |
-| CTO | 65 tests on SQLite and Postgres; port-reuse wrong-version bug fixed | Single host; adoption needs Linux `/proc` (elsewhere it redeploys) |
-| CISO | Non-root image, loopback-only compose ports, exposure warning | Private vulnerability reporting still disabled |
-| COO | Image runs the deployer, smoke-tested in CI before publishing | GHCR package visibility not yet public; no tagged release |
-| CMO | README has restart section with measured numbers and screenshot | No LAUNCH.md yet |
-| CFO | Postgres no longer needed; footprint re-measured | None new |
-| GC | No new dependencies (sqlite3 is stdlib) | "Helm" is a CNCF project name in the same field |
+| CEO | Canary releases close the "sometimes broken build" gap | No users yet; name conflict |
+| CPO | Dashboard shows the canary split, both error rates, Promote/Abort | Canary judges errors only, not latency |
+| CTO | 87 tests on SQLite and Postgres; deploy lock split so self-healing runs during a canary | Single host; canary replicas orphaned if the deployer dies mid-canary |
+| CISO | Promote/abort behind the token; deps clean | Private vulnerability reporting still disabled |
+| COO | CLI `--canary`/`--no-canary`, `canary promote/abort` | No tagged release; no GitHub Action deploy step |
+| CMO | LAUNCH.md drafted; README has measured canary numbers and a real screenshot | Launch blocked on name and release |
+| CFO | No new services; canary overlap bounded by steps x step_seconds | Memory peak on a small VPS during long canaries |
+| GC | No new dependencies; routing cookie holds only a number 0 to 99 | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] Canary deploys: send N% of proxy traffic to the new version and compare error rates before full switch. (CPO/CTO)
-2. [ ] GitHub Action step `deploy` example: CI job that deploys and fails on rollback. (COO)
-3. [ ] Deploy history detail page with per-deploy traffic numbers and one-click rollback to any previous version. (CPO)
+1. [ ] GitHub Action step `deploy` example: CI job that deploys (canary or rolling) and fails on rollback. (COO)
+2. [ ] Deploy history detail page with per-deploy traffic numbers and one-click rollback to any previous version. (CPO)
+3. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO)
 4. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO)
-5. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version). (CTO)
-6. [ ] LAUNCH.md drafts per social post rules; record a new demo with a user app and a restart. (CMO)
+5. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version), reusing the new per-replica counters. (CTO)
+6. [ ] Clean up canary replicas left by a deployer that died mid-canary. (CTO)
 7. [ ] Contributor kit: CODE_OF_CONDUCT and 3-5 good first issues (templates done). (COO/CMO)
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
-10. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-11. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-12. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-13. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
+11. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+12. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+13. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+14. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+15. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -80,9 +84,9 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
 - [x] Package or container publishing workflow with exact steps for Shreyash (GHCR image of the deployer, tested before push; Shreyash: set package visibility to public) [COO]
 - [x] Cost and business model section with measured numbers [CFO]
 - [ ] Repo description, homepage and topics (description and topics set; no homepage) [CMO]
-- [ ] LAUNCH.md drafted per social post rules [CMO]
+- [x] LAUNCH.md drafted per social post rules (2026-12-14) [CMO]
 
-**Status: 9 of 13. Not launch ready.**
+**Status: 10 of 13. Not launch ready.**
 
 ## Open decisions for Shreyash
 
@@ -93,7 +97,7 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
 3. **GHCR package visibility.** After this PR merges, the `docker` job publishes
    `ghcr.io/shreyash021104/cicd-self-healing`. New packages start private; make it public
    in the package's settings so `docker pull` works without a login.
-4. **First release and launch timing.**
+4. **First release and launch timing.** LAUNCH.md has drafts to rewrite in your own words.
 
 ## Sources
 
@@ -104,6 +108,12 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
 - Kamal proxy command docs: `kamal proxy reboot` "is going to cause a small outage on each server": https://kamal-deploy.org/docs/commands/proxy/ (read 2026-12-10)
 - PM2 startup docs, "keep your process list intact across expected or unexpected machine restarts" via `pm2 save` / `pm2 resurrect`: https://pm2.keymetrics.io/docs/usage/startup/ (read 2026-12-10). Users of process managers expect restore after reboot.
 - kamal-proxy README has no mention of persisted routing state; not verified either way: https://github.com/basecamp/kamal-proxy (read 2026-12-10)
+- Argo Rollouts analysis docs, failed analysis aborts and sets canary weight to zero: https://argo-rollouts.readthedocs.io/en/stable/features/analysis (read 2026-12-14)
+- kamal-proxy traffic controls, third-party summary of its code (not upstream docs): rollout split by `kamal-rollout` cookie, "Observe the rollout and adjust the split as needed": https://www.greptile.com/grepository/basecamp/kamal-proxy/docs/traffic-controls (read 2026-12-14)
+- Gateway API traffic splitting, "`weight` indicates a proportional split of traffic": https://gateway-api.sigs.k8s.io/guides/traffic-splitting/ (read 2026-12-14)
+- Show HN guidelines: https://news.ycombinator.com/showhn.html (read 2026-12-14)
+- r/selfhosted rules via mirror https://axebps-redlib.hf.space/r/selfhosted/wiki/rules (read 2026-12-14, date of copy unknown)
+- r/devops weekly self-promotion thread via mirror https://r.datuan.dev/r/devops (read 2026-12-14; live rules page not read)
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
 ## Decision Log
@@ -117,3 +127,7 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
   after a deployer crash a deploy could report a new version while old code served users.
   Shipped restart safety (adopt or redeploy) plus SQLite default, compose and a CI-tested
   deployer image. CPO wanted canary first; it is next.
+- **2026-12-14 22:10** Third meeting ([minutes](meetings/2026-12-14-2210.md)). Shipped
+  canary releases with an error-rate gate vs stable: a flaky build failed 0.3% of requests
+  as a canary vs 33% as a plain rolling deploy. COO wanted the GitHub Action deploy step
+  first; it is next. Bundled LAUNCH.md drafts and a Set-Cookie forwarding fix.

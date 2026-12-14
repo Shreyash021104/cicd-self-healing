@@ -238,5 +238,13 @@ def real_pod_factory(version, port, broken_health=False, broken_work=False) -> P
     return SpecPod(default_spec(), version, port, _broken_env(broken_health, broken_work))
 
 
+def flaky_pod_factory(every: int = 3):
+    """Sample service where every Nth /work request fails (demo of what a canary catches)."""
+    def factory(version, port, broken_health=False, broken_work=False) -> Pod:
+        env = {**_broken_env(broken_health, broken_work), "FLAKY_WORK": str(every)}
+        return SpecPod(default_spec(), version, port, env)
+    return factory
+
+
 def fake_pod_factory(version, port, broken_health=False, broken_work=False) -> Pod:
     return FakePod(version, ready=not broken_health, work=not broken_work, port=port)

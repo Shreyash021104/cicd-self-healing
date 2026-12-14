@@ -9,6 +9,9 @@ bad:
   BROKEN_HEALTH=1 — /health never returns 200 (readiness gate never opens)
   BROKEN_WORK=1   — /health is fine but /work 500s (looks healthy, but the
                     critical path is broken — exactly what a smoke test catches)
+  FLAKY_WORK=N    — every Nth /work request 500s, the first one succeeds. Passes
+                    readiness AND the smoke test, fails real users under load:
+                    the case only a canary with an error-rate gate catches.
 """
 from __future__ import annotations
 
@@ -19,6 +22,8 @@ from fastapi import FastAPI, Response
 VERSION = os.getenv("VERSION", "v1")
 BROKEN_HEALTH = os.getenv("BROKEN_HEALTH") == "1"
 BROKEN_WORK = os.getenv("BROKEN_WORK") == "1"
+FLAKY_EVERY = int(os.getenv("FLAKY_WORK") or 0)
+_calls = {"n": 0}
 
 app = FastAPI()
 
@@ -34,6 +39,10 @@ async def health():
 async def work():
     if BROKEN_WORK:
         return Response('{"error":"critical path broken"}', status_code=500,
+                        media_type="application/json")
+    _calls["n"] += 1
+    if FLAKY_EVERY > 0 and _calls["n"] % FLAKY_EVERY == 0:
+        return Response('{"error":"intermittent failure"}', status_code=500,
                         media_type="application/json")
     return {"result": "ok", "version": VERSION}
 

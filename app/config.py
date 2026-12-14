@@ -44,6 +44,13 @@ class Config:
     # still running, or redeploy the last good version if they are gone.
     restore_on_boot: bool = os.getenv("RESTORE_ON_BOOT", "1").lower() not in ("0", "false", "no", "")
 
+    # Canary defaults, used by `deploy --canary` when deploy.yaml has no `canary:` section.
+    # Tuned for the dashboard demo (the probe sends about 4 requests per second).
+    canary_steps: str = os.getenv("CANARY_STEPS", "25,50")
+    canary_step_seconds: float = float(os.getenv("CANARY_STEP_SECONDS", "10"))
+    canary_max_error_rate: float = float(os.getenv("CANARY_MAX_ERROR_RATE", "0.05"))
+    canary_min_requests: int = int(os.getenv("CANARY_MIN_REQUESTS", "5"))
+
     # Liveness monitor
     liveness_interval: float = float(os.getenv("LIVENESS_INTERVAL", "2"))
 

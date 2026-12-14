@@ -12,3 +12,10 @@ health:
 smoke:
   - path: /              # the critical path; must answer 200 before traffic switches
     expect_status: 200
+# Optional: release to a slice of users first and roll back on errors.
+# Uncomment, then `python -m app deploy` runs a canary (use --no-canary to skip it).
+# canary:
+#   steps: [10, 50]
+#   step_seconds: 30
+#   max_error_rate: 0.05
+#   min_requests: 20

@@ -76,6 +76,63 @@ The dashboard shows the same thing live: a probe sends a request through the pro
 
 <p align="center"><img src="docs/dashboard.png" alt="Dashboard after a good upgrade, a rolled-back broken build and a self-healed crash, with 66 ok and 0 failed requests through the proxy" width="85%" /></p>
 
+## Canary releases: a slice of users first, judged on real errors
+
+Readiness and the smoke test catch builds that are broken. They do not catch builds that
+are *sometimes* broken: a race, a slow query, one bad code path. Those pass every probe
+and fail real users. A canary release gives the new version a small, growing slice of
+real traffic first and compares its error rate with the version already serving:
+
+```yaml
+# deploy.yaml
+canary:
+  steps: [10, 50]        # % of users on the new version, one step after another
+  step_seconds: 30       # how long each step is watched
+  max_error_rate: 0.05   # canary may fail at most 5 points more often than stable
+  min_requests: 20       # judge only after this many canary requests
+```
+
+```bash
+python -m app deploy --version "$(git rev-parse --short HEAD)"   # canary, since the spec has one
+python -m app deploy --canary      # canary with CANARY_* defaults, even without a spec section
+python -m app deploy --no-canary   # plain rolling deploy
+python -m app canary promote       # skip the remaining steps (or: abort)
+```
+
+How it decides:
+
+1. New replicas start and pass readiness and the smoke test, exactly as before. The old
+   replicas keep serving.
+2. The proxy gives each user a bucket from 0 to 99 in a `canary_bucket` cookie. Buckets
+   below the current step (say 10) go to the canary, so a user sees one version for the
+   whole release and moving to 50% only adds users.
+3. The proxy counts requests and errors (5xx or unreachable) per replica. The canary fails
+   if its error rate goes above the stable version's rate plus `max_error_rate`. Comparing
+   with stable means a shared outage (a database down for everyone) is not blamed on the
+   new code.
+4. Failure, a canary replica that dies, or `canary abort` puts the split back to 0% and
+   stops the canary replicas. The stable replicas were never touched. Otherwise, after
+   the last step, traffic switches fully, the same way a rolling deploy does.
+
+Self-healing keeps running during a canary, and only one release runs at a time (a
+deploy request during a canary gets HTTP 409). The dashboard shows the split, both error rates and Promote/Abort
+buttons; its "Deploy flaky build" button ships a sample build where 1 in 3 requests fails.
+
+**Measured** (`tests/test_zero_downtime.py`, real processes behind the real proxy, every
+request a new visitor, 3 runs on 2026-12-14): that flaky build released as a canary
+(25% then 50%, 6 s steps) was rolled back after 13 to 14 canary requests, and **4 to 5 of
+about 1,250 requests failed during the whole deploy (0.3 to 0.4%)**. The same build as a
+plain rolling deploy passed every check, went live, and then failed **33.3 to 33.4%** of
+requests.
+
+<p align="center"><img src="docs/canary.png" alt="Dashboard after a flaky build was released as a canary: 2 of 5 canary requests failed (40%) against 0 of 9 on stable, so it was rolled back and v2 kept serving" width="85%" /></p>
+
+Limits, honestly: the gate needs traffic, so on a quiet app a canary with no errors passes
+on its health checks alone (and one with any error but under `min_requests` fails). Only
+error rate is judged, not latency. If the deployer restarts mid-canary, the deploy is
+marked interrupted and the stable version is restored; the canary replicas are left
+running until you stop them.
+
 ## Survives restarts of the deployer itself
 
 The deployer records the live replica set (version, port, pid, command) on every switch.
@@ -109,6 +166,7 @@ regression test).
 | Runs | local processes, no Docker needed | Docker containers via Kamal | Docker containers, Heroku-style git push |
 | Switch traffic when | all new replicas pass readiness **and** a smoke test on your critical paths | new instance answers its health check (`GET /up` by default) | checks pass; by default it waits 10 s per container |
 | Failed release | automatic rollback, old replicas never stopped | deploy exits non-zero, no switch | traffic moves only after checks pass |
+| Canary release | % steps with a sticky per-user split, automatic rollback on error rate vs stable | percentage or allowlist "rollout" split by a `kamal-rollout` cookie; you observe and adjust it yourself (per a [third-party summary of its code](https://www.greptile.com/grepository/basecamp/kamal-proxy/docs/traffic-controls), not verified against upstream docs) | not covered in its zero-downtime docs |
 | Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
 | Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
 | Audit trail + dashboard | SQLite (default) or Postgres history, live timeline | CLI | CLI |
