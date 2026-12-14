@@ -12,6 +12,7 @@ safety as code changes.
     health: {path: /health}
     smoke:
       - {path: /, expect_status: 200}
+    canary: {steps: [10, 50], step_seconds: 30}      # optional, see Canary
 
 Each replica gets its own port: ``{port}`` in the command is replaced with it
 and it is also exported as ``$PORT``. ``{python}`` is replaced with the Python
@@ -46,6 +47,37 @@ class Probe(BaseModel):
         return v
 
 
+class Canary(BaseModel):
+    """Canary release: after readiness and the smoke test pass, send only a slice of
+    real user traffic to the new version, compare its error rate with the stable
+    version's, and switch fully only if it holds up.
+
+        canary:
+          steps: [10, 50]        # % of traffic per step, increasing
+          step_seconds: 30       # how long each step is watched
+          max_error_rate: 0.05   # canary may fail at most 5 points more than stable
+          min_requests: 20       # below this, any canary failure fails the canary
+    """
+    steps: list[int] = Field(default_factory=lambda: [10, 50], min_length=1, max_length=10)
+    step_seconds: float = Field(30, gt=0, le=3600)
+    max_error_rate: float = Field(0.05, ge=0, le=1)
+    min_requests: int = Field(20, ge=1, le=1_000_000)
+
+    @field_validator("steps")
+    @classmethod
+    def _steps(cls, v: list[int]) -> list[int]:
+        if any(not 1 <= s <= 99 for s in v):
+            raise ValueError("each canary step is a percentage from 1 to 99")
+        if any(b <= a for a, b in zip(v, v[1:])):
+            raise ValueError("canary steps must increase, for example [10, 50]")
+        return v
+
+    def describe(self) -> str:
+        return (f"steps {'/'.join(f'{s}%' for s in self.steps)}, {self.step_seconds:g}s each, "
+                f"max error rate +{self.max_error_rate:.0%} over stable, "
+                f"min {self.min_requests} requests")
+
+
 class Spec(BaseModel):
     name: str = Field("app", min_length=1, max_length=64)
     command: list[str]
@@ -56,6 +88,8 @@ class Spec(BaseModel):
     # Critical-path checks run against every new replica after all are ready.
     # Empty -> the health probe doubles as the smoke test.
     smoke: list[Probe] = Field(default_factory=list)
+    # Present -> deploys are canary releases by default (`deploy --no-canary` skips it).
+    canary: Canary | None = None
 
     @field_validator("command", mode="before")
     @classmethod

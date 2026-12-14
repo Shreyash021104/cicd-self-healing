@@ -31,6 +31,12 @@
   .s-deployed{color:var(--green);background:rgba(110,231,183,.14);} .s-rolled_back{color:var(--red);background:rgba(255,92,92,.14);} .s-deploying{color:var(--blue);background:rgba(79,140,255,.14);}
   #msg{margin-left:8px;color:var(--muted);font-size:13px;}
   .mono{font-family:ui-monospace,monospace;}
+  .b-flaky{background:#f0c674;color:#1a1200;} .b-promote{background:var(--green);color:#04120c;} .b-abort{background:var(--red);color:#1a0000;}
+  label.opt{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;margin:2px 0 8px;}
+  .split{display:flex;height:14px;border-radius:4px;overflow:hidden;margin:10px 0 4px;background:#2a3446;}
+  .split .st{background:var(--blue);} .split .ca{background:var(--amber);}
+  .cmp td{font-family:ui-monospace,monospace;} .over{color:var(--red);font-weight:700;}
+  .s-interrupted{color:var(--amber);background:rgba(245,166,35,.14);}
   .traffic{font-size:20px;font-weight:700;} .tok{color:var(--green);} .tfail{color:var(--red);margin-left:14px;}
 </style>
 </head>
@@ -55,16 +61,34 @@
           <span class="tfail" id="tfail">0</span> failed</div>
         <div class="sub">synthetic requests sent through the proxy since start</div>
       </div>
+      <div class="panel" id="canarypanel" style="display:none">
+        <h2>Canary release</h2>
+        <div><b class="mono" id="cver">—</b> <span class="sub" id="cphase"></span></div>
+        <div class="split"><div class="st" id="cst"></div><div class="ca" id="cca"></div></div>
+        <div class="sub" id="cstep"></div>
+        <table class="cmp" style="margin-top:8px"><thead><tr><th></th><th>Requests</th><th>Failed</th><th>Error rate</th></tr></thead>
+          <tbody><tr><td>stable</td><td id="sreq">0</td><td id="serr">0</td><td id="srate">—</td></tr>
+                 <tr><td>canary</td><td id="creq">0</td><td id="cerr">0</td><td id="crate">—</td></tr></tbody></table>
+        <div class="sub" id="climit" style="margin-top:6px"></div>
+        <div id="cbuttons" style="margin-top:6px">
+          <button class="b-promote" id="promote">Promote now</button>
+          <button class="b-abort" id="abort">Abort canary</button>
+        </div>
+        <div class="sub" id="cresult" style="margin-top:6px"></div>
+      </div>
       <div class="panel">
         <h2>Actions</h2>
+        <label class="opt"><input type="checkbox" id="usecanary" checked /> release as a canary (a slice of users first)</label>
         <button class="b-good" id="good">Deploy healthy build</button>
+        <button class="b-flaky" id="flaky">Deploy flaky build</button>
         <button class="b-bad" id="bad">Deploy broken build</button>
         <button class="b-crash" id="crash">Crash a replica</button>
+        <div class="sub" style="margin-top:4px">flaky: 1 in 3 requests fail; it passes readiness and the smoke test, only a canary catches it</div>
         <div id="msg"></div>
       </div>
       <div class="panel">
         <h2>Deployment history</h2>
-        <table><thead><tr><th>Ver</th><th>Status</th><th>Note</th></tr></thead><tbody id="hist"></tbody></table>
+        <table><thead><tr><th>Ver</th><th>How</th><th>Status</th><th>Note</th></tr></thead><tbody id="hist"></tbody></table>
       </div>
     </div>
     <div class="panel">
@@ -95,7 +119,8 @@ async function refresh() {
     failed: `restore after restart FAILED${r.version ? " for " + r.version : ""}: ${r.note || ""}`,
   }[r.action];
   $("restore").textContent = (rmsg ? rmsg + " · " : "") + `history stored in ${s.database || "?"}`;
-  $("hist").innerHTML = s.history.map(h=>`<tr><td class="mono">${esc(h.version)}</td>
+  renderCanary(s.canary);
+  $("hist").innerHTML = s.history.map(h=>`<tr><td class="mono">${esc(h.version)}</td><td style="color:var(--muted)">${esc(h.strategy)}</td>
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
   $("feed").innerHTML = s.events.map(e=>{
@@ -108,9 +133,34 @@ async function refresh() {
   }).join("");
 }
 
+const pct = (n, d) => d ? (100 * n / d).toFixed(1) + "%" : "—";
+function renderCanary(c) {
+  if (!c) { $("canarypanel").style.display = "none"; return; }
+  $("canarypanel").style.display = "";
+  const running = c.phase === "running";
+  $("cver").textContent = c.version;
+  $("cphase").textContent = {running:"running", passed:"passed, promoted to 100%", promoted:"promoted early",
+    failed:"FAILED, rolled back", aborted:"aborted, rolled back"}[c.phase] || c.phase;
+  $("cphase").style.color = running ? "var(--amber)" : (c.phase==="passed"||c.phase==="promoted") ? "var(--green)" : "var(--red)";
+  $("cst").style.width = (100 - c.percent) + "%"; $("cca").style.width = c.percent + "%";
+  const left = c.step_ends_at ? Math.max(0, Math.round(c.step_ends_at - Date.now()/1000)) : 0;
+  $("cstep").textContent = running
+    ? `step ${c.step}/${c.steps.length}: ${c.percent}% of users on the canary, ${left}s left in this step (steps ${c.steps.join("% → ")}%)`
+    : `steps ${c.steps.join("% → ")}%, ${c.step_seconds}s each`;
+  const [cr, ce] = c.canary, [sr, se] = c.stable;
+  $("sreq").textContent = sr; $("serr").textContent = se; $("srate").textContent = pct(se, sr);
+  $("creq").textContent = cr; $("cerr").textContent = ce; $("crate").textContent = pct(ce, cr);
+  $("crate").className = (c.limit != null && cr && ce / cr > c.limit) ? "over" : "";
+  $("climit").textContent = c.limit != null
+    ? `limit: canary error rate ≤ ${(100*c.limit).toFixed(1)}% (stable + ${(100*c.max_error_rate).toFixed(0)} points), judged after ${c.min_requests} requests`
+    : "";
+  $("cbuttons").style.display = running ? "" : "none";
+  $("cresult").textContent = c.result ? "result: " + c.result : "";
+}
+
 let token = "";   // kept in memory only, never written to storage
 async function act(url, body, label) {
-  ["good","bad","crash"].forEach(id=>$(id).disabled=true);
+  ["good","flaky","bad","crash"].forEach(id=>$(id).disabled=true);
   $("msg").textContent = label;
   try {
     const send = () => {
@@ -125,10 +175,24 @@ async function act(url, body, label) {
     }
     if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.detail || ("request failed: " + r.status)); }
   }
-  finally { ["good","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
+  finally { ["good","flaky","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
 }
-$("good").onclick = () => act("/api/deploy", {broken:false}, "deploying healthy build…");
-$("bad").onclick = () => act("/api/deploy", {broken:true}, "deploying broken build (watch it roll back)…");
+const strategy = () => $("usecanary").checked ? "canary" : "rolling";
+$("good").onclick = () => act("/api/deploy", {broken:false, strategy:strategy()}, "deploying healthy build…");
+$("flaky").onclick = () => act("/api/deploy", {flaky:true, strategy:strategy()}, "deploying flaky build…");
+$("bad").onclick = () => act("/api/deploy", {broken:true, strategy:strategy()}, "deploying broken build (watch it roll back)…");
+async function canaryCmd(action) {
+  const h = {}; if (token) h["authorization"] = "Bearer " + token;
+  let r = await fetch("/api/canary/" + action, {method:"POST", headers:h});
+  if (r.status === 401) {
+    token = prompt("This control plane needs its API token (DEPLOY_API_TOKEN):") || "";
+    if (token) r = await fetch("/api/canary/" + action, {method:"POST", headers:{"authorization":"Bearer " + token}});
+  }
+  if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.detail || ("request failed: " + r.status)); }
+  refresh();
+}
+$("promote").onclick = () => canaryCmd("promote");
+$("abort").onclick = () => canaryCmd("abort");
 $("crash").onclick = () => act("/api/crash", null, "crashing a replica…");
 
 refresh();
