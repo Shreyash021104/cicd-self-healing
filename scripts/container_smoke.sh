@@ -38,6 +38,13 @@ expect "$out" '"status":"deployed"' "deploy"
 expect "$(curl -fsS "$PROXY/work")" '"version":"smoke1"' "proxy after deploy"
 echo "deploy ok, proxy serves smoke1"
 
+out=$(curl -fsS -X POST "$API/api/deploy" -H 'content-type: application/json' -d '{"version":"smoke2"}')
+expect "$out" '"status":"deployed"' "second deploy"
+out=$(curl -fsS -X POST "$API/api/rollback" -H 'content-type: application/json' -d '{}')
+expect "$out" '"strategy":"rollback"' "rollback"
+expect "$(curl -fsS "$PROXY/work")" '"version":"smoke1"' "proxy after rollback"
+echo "rollback ok, proxy serves smoke1 again"
+
 docker restart "$NAME" >/dev/null
 wait_for "$PROXY/work" 200 30
 expect "$(curl -fsS "$PROXY/work")" '"version":"smoke1"' "proxy after restart"
