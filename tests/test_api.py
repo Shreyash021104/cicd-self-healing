@@ -17,7 +17,6 @@ def client_for(monkeypatch, store):
         monkeypatch.setattr(api, "cfg", cfg)
         monkeypatch.setattr(api, "real_pod_factory", fake_pod_factory)
         monkeypatch.setattr(api, "spec_pod_factory", lambda spec: fake_pod_factory)
-        monkeypatch.setattr(api, "flaky_pod_factory", lambda every: fake_pod_factory)
         return TestClient(api.app)
     return make
 

@@ -132,12 +132,14 @@ class Controller:
 
     def deploy(self, version: str, *, broken_health: bool = False, broken_work: bool = False,
                strategy: str = "rolling", factory=None, replicas: int | None = None,
-               canary: Canary | None = None) -> dict:
+               canary: Canary | None = None, release: dict | None = None) -> dict:
         """Roll out ``version``. ``factory``/``replicas`` override the defaults for this
         deploy (used when a spec file changed); they become the new defaults only if
         the deploy succeeds, so a failed deploy leaves self-healing untouched. With
         ``canary`` the new version first takes a growing slice of real traffic and
-        must keep its error rate in line with the stable version before switching."""
+        must keep its error rate in line with the stable version before switching.
+        ``release`` (spec JSON + code snapshot, see app/releases.py) is stored with the
+        deployment row so the exact same release can be started again later."""
         factory = factory or self.factory
         want = replicas or self.replicas
         if canary is not None:
@@ -145,6 +147,8 @@ class Controller:
         with self.deploy_lock:
             with self.lock:
                 dep_id = self.store.start_deploy(version, strategy)
+                if release:
+                    self.store.set_release(dep_id, release)
                 self.store.event(dep_id, f"rolling out {version} ({want} replicas)")
                 new_pods: list[Pod] = []
 
@@ -298,9 +302,13 @@ class Controller:
         return self.store.finish_deploy(dep_id, "rolled_back", reason)
 
     # ── Restart safety: bring back what was serving before ─────────────────
-    def restore(self) -> dict:
+    def restore(self, resolve=None) -> dict:
         """Called once when the control plane starts. Returns what happened:
-        {"action": "none" | "adopted" | "redeployed" | "failed", ...}."""
+        {"action": "none" | "adopted" | "redeployed" | "failed", ...}.
+
+        ``resolve(deployment_row)`` may return {"factory", "replicas", "adopter",
+        "release"} for the release that row recorded, so adopted replicas are healed
+        and missing ones redeployed from that release's own code, not the working folder."""
         interrupted = self.store.mark_interrupted()
         if interrupted:
             self.store.event(None, f"{interrupted} deploy(s) were interrupted by a restart",
@@ -310,15 +318,21 @@ class Controller:
             return {"action": "none"}
         version = last["version"]
         records = [r for r in self.store.live() if r["version"] == version]
+        pinned = (resolve(last) if resolve else None) or {}
+        adopter = pinned.get("adopter") or self.adopter
 
         adopted: list[Pod] = []
-        if self.adopter:
+        if adopter:
             for r in records:
-                pod = self.adopter(r)
+                pod = adopter(r)
                 if pod is not None:
                     adopted.append(pod)
 
         with self.lock:
+            if pinned.get("factory"):
+                # Self-healing restarts replicas from this release from now on.
+                self.factory = pinned["factory"]
+                self.replicas = pinned.get("replicas") or self.replicas
             if adopted:
                 self.pods = adopted
                 self.current_version = version
@@ -335,7 +349,8 @@ class Controller:
                if adopted else "no replicas still running")
         self.store.event(last["id"], f"control plane restarted: {why}; redeploying {version}",
                          kind="restore")
-        result = self.deploy(version, strategy="restore")
+        result = self.deploy(version, strategy="restore", factory=pinned.get("factory"),
+                             replicas=pinned.get("replicas"), release=pinned.get("release"))
         if result["status"] == "deployed":
             return {"action": "redeployed", "version": version, "deploy_id": result["id"]}
         return {"action": "failed", "version": version, "note": result.get("note")}

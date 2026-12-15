@@ -4,8 +4,9 @@
 #   open http://localhost:8097      # dashboard: click "Deploy healthy build"
 #   curl localhost:8098/work        # your users' URL (the traffic proxy)
 #
-# Deploy history and the live-replica record live in the "deploy-data" volume, so
-# `docker compose restart` brings the last good version back on its own.
+# Deploy history, the live-replica record and release copies (for rollback) live in
+# the "deploy-data" volume, so `docker compose restart` brings the last good version
+# back on its own.
 #
 # Deploy your own app instead of the sample: mount its folder and point
 # DEPLOY_SPEC at its deploy.yaml, for example

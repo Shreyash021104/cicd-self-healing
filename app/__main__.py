@@ -4,6 +4,8 @@
     python -m app deploy [--version V]       # ask a running control plane to roll out
     python -m app deploy --canary            # ...as a canary: a slice of users first
     python -m app canary promote|abort       # finish a running canary now
+    python -m app releases                   # successful releases you can go back to
+    python -m app rollback [--to V | --id N] # start an earlier release again, exactly
     python -m app validate deploy.yaml       # check a spec file without deploying
     python -m app migrate                    # create schema
 
@@ -90,6 +92,56 @@ def _canary(args) -> int:
     return 0
 
 
+def _releases(args) -> int:
+    import httpx
+
+    from .config import cfg
+    url = args.url or f"http://{cfg.api_host}:{cfg.api_port}"
+    try:
+        r = httpx.get(f"{url}/api/releases", params={"limit": args.limit}, timeout=10)
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        print(f"cannot list releases from {url}: {e}", file=sys.stderr)
+        return 2
+    rows = r.json()["releases"]
+    if not rows:
+        print("no successful releases yet")
+        return 0
+    print(f"{'ID':>5}  {'VERSION':<20} {'HOW':<9} {'CODE':<10} {'ROLLBACK':<9} DEPLOYED")
+    for x in rows:
+        code = (f"{x['bytes'] / 1024:.0f} KB" if x["bytes"] is not None else "copy") \
+            if x["snapshot"] else "in place"
+        back = "current" if x["current"] else ("yes" if x["available"] else "no")
+        print(f"{x['id']:>5}  {x['version']:<20} {x['strategy']:<9} {code:<10} {back:<9} "
+              f"{x['started_at']}")
+    return 0
+
+
+def _rollback(args) -> int:
+    import httpx
+
+    from .config import cfg
+    url = args.url or f"http://{cfg.api_host}:{cfg.api_port}"
+    headers = {"Authorization": f"Bearer {cfg.api_token}"} if cfg.api_token else {}
+    body = {"id": args.id} if args.id else ({"version": args.to} if args.to else {})
+    try:
+        r = httpx.post(f"{url}/api/rollback", json=body, headers=headers, timeout=args.timeout)
+    except httpx.HTTPError as e:
+        print(f"cannot reach control plane at {url}: {e}", file=sys.stderr)
+        return 2
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"detail": r.text}
+    if r.status_code != 200:
+        print(f"rollback refused ({r.status_code}): {data.get('detail', data)}", file=sys.stderr)
+        return 2
+    print(json.dumps(data, indent=2, default=str))
+    # The old release goes through readiness and the smoke test like any deploy; if it
+    # fails them, what is serving now keeps serving and this exits 1.
+    return 0 if data.get("status") == "deployed" else 1
+
+
 def _validate(path: str) -> int:
     from .spec import SpecError, load_spec
     try:
@@ -99,7 +151,9 @@ def _validate(path: str) -> int:
         return 1
     print(f"ok: {spec.name}, {spec.replicas} replicas, command {spec.argv(0)[0]!r}, "
           f"health {spec.health.path}, smoke {[p.path for p in spec.smoke_probes()]}"
-          + (f", canary {spec.canary.describe()}" if spec.canary else ""))
+          + (f", canary {spec.canary.describe()}" if spec.canary else "")
+          + (f", each release copies {spec.cwd} (keep {spec.release.keep})"
+             if spec.release.snapshot else ", no release snapshots"))
     return 0
 
 
@@ -122,6 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("canary", help="promote or abort a running canary release")
     c.add_argument("action", choices=["promote", "abort"])
     c.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
+    r = sub.add_parser("releases", help="list successful releases you can roll back to")
+    r.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
+    r.add_argument("--limit", type=int, default=20)
+    b = sub.add_parser("rollback", help="start an earlier successful release again")
+    who = b.add_mutually_exclusive_group()
+    who.add_argument("--to", metavar="VERSION", help="newest successful release of this version")
+    who.add_argument("--id", type=int, help="deployment id from `releases`")
+    b.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
+    b.add_argument("--timeout", type=float, default=600)
     v = sub.add_parser("validate", help="check a deploy.yaml without deploying")
     v.add_argument("spec")
     sub.add_parser("migrate", help="create the database schema")
@@ -136,6 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         return _deploy(args)
     if args.cmd == "canary":
         return _canary(args)
+    if args.cmd == "releases":
+        return _releases(args)
+    if args.cmd == "rollback":
+        return _rollback(args)
     if args.cmd == "validate":
         return _validate(args.spec)
     from .config import cfg

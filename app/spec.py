@@ -13,6 +13,7 @@ safety as code changes.
     smoke:
       - {path: /, expect_status: 200}
     canary: {steps: [10, 50], step_seconds: 30}      # optional, see Canary
+    release: {keep: 5}                               # optional, see Release
 
 Each replica gets its own port: ``{port}`` in the command is replaced with it
 and it is also exported as ``$PORT``. ``{python}`` is replaced with the Python
@@ -78,6 +79,36 @@ class Canary(BaseModel):
                 f"min {self.min_requests} requests")
 
 
+DEFAULT_EXCLUDE = [".git", ".data", "__pycache__", "*.pyc", ".venv", "venv", ".pytest_cache",
+                   ".mypy_cache", ".ruff_cache", ".DS_Store"]
+
+
+class Release(BaseModel):
+    """Immutable releases: on every deploy the app's folder (``cwd``) is copied into
+    its own release folder and the replicas run from that copy. Self-healing, restore
+    after a restart and rollback then always start exactly the code that version was
+    deployed with, not whatever is on disk at the time.
+
+        release:
+          snapshot: true        # default for your own app
+          exclude: [.git, "*.log"]   # names or glob patterns, matched at any depth
+          keep: 5               # successful releases kept on disk for rollback
+          max_mb: 500           # refuse to deploy a folder bigger than this
+    """
+    snapshot: bool = True
+    exclude: list[str] = Field(default_factory=lambda: list(DEFAULT_EXCLUDE), max_length=100)
+    keep: int = Field(5, ge=1, le=100)
+    max_mb: float = Field(500, gt=0, le=100_000)
+
+    @field_validator("exclude")
+    @classmethod
+    def _exclude(cls, v: list[str]) -> list[str]:
+        if any(not p or "/" in p.strip("/") or p in (".", "..") for p in v):
+            raise ValueError("exclude entries are file or folder names or glob patterns "
+                             "such as node_modules or *.log, without '/'")
+        return [p.strip("/") for p in v]
+
+
 class Spec(BaseModel):
     name: str = Field("app", min_length=1, max_length=64)
     command: list[str]
@@ -90,6 +121,7 @@ class Spec(BaseModel):
     smoke: list[Probe] = Field(default_factory=list)
     # Present -> deploys are canary releases by default (`deploy --no-canary` skips it).
     canary: Canary | None = None
+    release: Release = Field(default_factory=Release)
 
     @field_validator("command", mode="before")
     @classmethod
@@ -132,6 +164,8 @@ def default_spec(replicas: int = 3) -> Spec:
                  "--port", "{port}", "--log-level", "error"],
         cwd=str(ROOT), replicas=replicas,
         health=Probe(path="/health"), smoke=[Probe(path="/work")],
+        # The sample's code ships inside the deployer itself, so there is nothing to copy.
+        release=Release(snapshot=False),
     )
 
 
