@@ -42,7 +42,14 @@ CREATE TABLE IF NOT EXISTS live_replicas (
   pid        integer,
   argv       text NOT NULL DEFAULT '[]'
 );
+-- Release record (added 2026-12-15): the spec a deploy ran with and its code snapshot.
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS spec_json text;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS release_path text;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS release_bytes bigint;
 """
+
+# Columns added after the first SQLite schema; added on migrate() if missing.
+RELEASE_COLUMNS = (("spec_json", "TEXT"), ("release_path", "TEXT"), ("release_bytes", "INTEGER"))
 
 _NOW = "(strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
 SQLITE_SCHEMA = f"""
@@ -99,7 +106,23 @@ class _BaseStore:
             "WHERE id=%s RETURNING *", (status, note, deploy_id), "one")
 
     def history(self, limit: int = 20) -> list[dict]:
-        return self._run("SELECT * FROM deployments ORDER BY id DESC LIMIT %s", (limit,), "all")
+        rows = self._run("SELECT * FROM deployments ORDER BY id DESC LIMIT %s", (limit,), "all")
+        return [{k: v for k, v in r.items() if k != "spec_json"} for r in rows]
+
+    # -- releases -----------------------------------------------------------
+    def set_release(self, deploy_id: int, release: dict):
+        """Record what a deploy runs: its spec (JSON) and code snapshot folder."""
+        self._run("UPDATE deployments SET spec_json=%s, release_path=%s, release_bytes=%s "
+                  "WHERE id=%s", (release.get("spec_json"), release.get("path"),
+                                  release.get("bytes"), deploy_id))
+
+    def get_deploy(self, deploy_id: int) -> Optional[dict]:
+        return self._run("SELECT * FROM deployments WHERE id=%s", (deploy_id,), "one")
+
+    def releases(self, limit: int = 20) -> list[dict]:
+        """Successful deploys, newest first: the versions you can roll back to."""
+        return self._run("SELECT * FROM deployments WHERE status='deployed' "
+                         "ORDER BY id DESC LIMIT %s", (limit,), "all")
 
     def recent_events(self, limit: int = 40) -> list[dict]:
         return self._run(
@@ -198,6 +221,10 @@ class SqliteStore(_BaseStore):
     def migrate(self):
         with self._lock:
             self.conn.executescript(SQLITE_SCHEMA)
+            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(deployments)")}
+            for name, kind in RELEASE_COLUMNS:
+                if name not in have:      # database created by an older version
+                    self.conn.execute(f"ALTER TABLE deployments ADD COLUMN {name} {kind}")
 
     def _run(self, sql, params=(), fetch=""):
         with self._lock:

@@ -12,6 +12,12 @@ health:
 smoke:
   - path: /              # the critical path; must answer 200 before traffic switches
     expect_status: 200
+# Every deploy copies this folder into RELEASES_DIR and runs from the copy, so
+# `python -m app rollback` can start any of the last `keep` releases again exactly.
+# release:
+#   keep: 5
+#   exclude: [.git, __pycache__, "*.log"]
+#   max_mb: 500
 # Optional: release to a slice of users first and roll back on errors.
 # Uncomment, then `python -m app deploy` runs a canary (use --no-canary to skip it).
 # canary:

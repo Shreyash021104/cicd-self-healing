@@ -37,6 +37,8 @@
   .split .st{background:var(--blue);} .split .ca{background:var(--amber);}
   .cmp td{font-family:ui-monospace,monospace;} .over{color:var(--red);font-weight:700;}
   .s-interrupted{color:var(--amber);background:rgba(245,166,35,.14);}
+  .b-rb{background:#2a3446;color:var(--fg);padding:5px 10px;font-size:12px;margin:0;}
+  .cur{color:var(--green);font-weight:700;font-size:11px;}
   .traffic{font-size:20px;font-weight:700;} .tok{color:var(--green);} .tfail{color:var(--red);margin-left:14px;}
 </style>
 </head>
@@ -87,6 +89,11 @@
         <div id="msg"></div>
       </div>
       <div class="panel">
+        <h2>Releases</h2>
+        <div class="sub" style="margin-bottom:8px">every successful deploy, with its own copy of the code. Rolling back starts that exact copy again, through readiness and the smoke test.</div>
+        <table><thead><tr><th>#</th><th>Ver</th><th>Code</th><th></th></tr></thead><tbody id="rels"></tbody></table>
+      </div>
+      <div class="panel">
         <h2>Deployment history</h2>
         <table><thead><tr><th>Ver</th><th>How</th><th>Status</th><th>Note</th></tr></thead><tbody id="hist"></tbody></table>
       </div>
@@ -123,6 +130,7 @@ async function refresh() {
   $("hist").innerHTML = s.history.map(h=>`<tr><td class="mono">${esc(h.version)}</td><td style="color:var(--muted)">${esc(h.strategy)}</td>
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
+  renderReleases(s.releases || []);
   $("feed").innerHTML = s.events.map(e=>{
     const m = e.message;
     const cls = e.kind==="heal" || e.kind==="restore" ? "heal"
@@ -131,6 +139,22 @@ async function refresh() {
     const t = new Date(e.ts).toLocaleTimeString();
     return `<div class="ev ${cls}"><span class="t">${t}</span><span class="m">${esc(e.message)}</span></div>`;
   }).join("");
+}
+
+function renderReleases(rows) {
+  const busy = $("good").disabled;
+  $("rels").innerHTML = rows.length ? rows.map(r => {
+    const code = !r.snapshot ? "in place" : (r.bytes != null ? (r.bytes/1024).toFixed(0) + " KB copy" : "copy");
+    const act = r.current ? `<span class="cur">SERVING</span>`
+      : r.available ? `<button class="b-rb" data-id="${r.id}" data-ver="${esc(r.version)}" ${busy?"disabled":""}>Roll back here</button>`
+      : `<span class="sub">files pruned</span>`;
+    return `<tr><td class="mono" style="color:var(--muted)">${r.id}</td><td class="mono">${esc(r.version)}</td>
+      <td style="color:var(--muted)">${code}</td><td>${act}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="sub">no successful releases yet</td></tr>`;
+  document.querySelectorAll("#rels button").forEach(b => b.onclick = () => {
+    if (confirm(`Start release #${b.dataset.id} (${b.dataset.ver}) again? It goes through readiness and the smoke test first.`))
+      act("/api/rollback", {id: Number(b.dataset.id)}, `rolling back to ${b.dataset.ver}…`);
+  });
 }
 
 const pct = (n, d) => d ? (100 * n / d).toFixed(1) + "%" : "—";

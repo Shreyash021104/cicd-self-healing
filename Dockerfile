@@ -20,7 +20,8 @@ COPY --from=builder /install /usr/local
 COPY app ./app
 COPY examples ./examples
 
-# Run as an unprivileged user; /data holds the SQLite history and live-replica record.
+# Run as an unprivileged user; /data holds the SQLite history, the live-replica record
+# and the release copies of your app that rollback uses.
 RUN useradd --create-home --uid 10001 deployer \
  && mkdir -p /data && chown deployer:deployer /data
 USER deployer
@@ -32,6 +33,7 @@ VOLUME ["/data"]
 ENV API_HOST=0.0.0.0 \
     PROXY_HOST=0.0.0.0 \
     DATABASE_URL=sqlite:////data/deploy.db \
+    RELEASES_DIR=/data/releases \
     PYTHONUNBUFFERED=1
 EXPOSE 8097 8098
 

@@ -51,6 +51,10 @@ class Config:
     canary_max_error_rate: float = float(os.getenv("CANARY_MAX_ERROR_RATE", "0.05"))
     canary_min_requests: int = int(os.getenv("CANARY_MIN_REQUESTS", "5"))
 
+    # Immutable releases: each deploy copies your app folder here and runs from the copy,
+    # so self-healing, restore and rollback start exactly the code that was deployed.
+    releases_dir: str = os.getenv("RELEASES_DIR", str(ROOT / ".data" / "releases"))
+
     # Liveness monitor
     liveness_interval: float = float(os.getenv("LIVENESS_INTERVAL", "2"))
 

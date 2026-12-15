@@ -17,12 +17,14 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from . import releases
 from .config import cfg
 from .controller import Controller
 from .db import open_store
-from .pod import adopt, flaky_pod_factory, real_pod_factory, spec_pod_factory
+from .pod import adopt, real_pod_factory, spec_pod_factory
 from .proxy import TrafficStats
-from .spec import Canary, SpecError, default_spec, load_spec
+from .releases import ReleaseError
+from .spec import Canary, Spec, SpecError, default_spec, load_spec
 
 PAGE = (Path(__file__).parent / "page.html").read_text()
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -33,6 +35,9 @@ _version_counter = {"n": 0}
 _app = {"name": "sample-service"}
 _monitor_stop = threading.Event()
 _restore: dict = {"action": "pending"}
+# Serializes snapshot -> deploy -> prune, so pruning never deletes a release that a
+# concurrent request just copied. The controller runs one deploy at a time anyway.
+_release_lock = threading.Lock()
 # Per-replica request/error counters, written by the traffic proxy, read by canaries.
 stats = TrafficStats()
 
@@ -99,6 +104,71 @@ def _spec_factory():
     return spec_pod_factory(spec), spec.replicas, spec.name, spec.canary
 
 
+def _current_spec(flaky: bool = False) -> tuple[Spec, Canary | None]:
+    """The spec the next deploy uses, read fresh, plus its canary plan (or None)."""
+    if not cfg.deploy_spec:
+        spec = default_spec(cfg.replicas)
+        if flaky:   # demo: the sample service fails 1 in 3 requests
+            spec = spec.model_copy(update={"env": {**spec.env, "FLAKY_WORK": "3"}})
+        _app["name"] = spec.name
+        return spec, None
+    spec = load_spec(cfg.deploy_spec)
+    _app["name"] = spec.name
+    return spec, spec.canary
+
+
+def _release_of(row: dict) -> dict:
+    return {"spec_json": row.get("spec_json"), "path": row.get("release_path"),
+            "bytes": row.get("release_bytes")}
+
+
+def _resolve_release(row: dict):
+    """For restore after a restart: start the release this deployment recorded."""
+    if not releases.available(row):
+        return None
+    spec = releases.load(row)
+    return {"factory": spec_pod_factory(spec), "replicas": spec.replicas,
+            "adopter": lambda record: adopt(spec, record), "release": _release_of(row)}
+
+
+def _prune() -> list[str]:
+    """Keep the newest ``release.keep`` successful releases on disk, delete the rest."""
+    try:
+        keep_n = _current_spec()[0].release.keep
+    except SpecError:
+        keep_n = 5
+    keep: list[str] = []
+    for row in _store.releases(500):
+        path = row.get("release_path")
+        if path and path not in keep:
+            keep.append(path)
+        if len(keep) >= keep_n:
+            break
+    gone = releases.prune(cfg.releases_dir, set(keep))
+    if gone:
+        _store.event(None, f"pruned {len(gone)} old release folder(s), keeping the newest "
+                           f"{keep_n}", kind="release")
+    return gone
+
+
+def _run_deploy(version: str, spec: Spec, release: dict, plan: Canary | None,
+                strategy: str = "rolling", broken: bool = False) -> dict:
+    factory = spec_pod_factory(releases.load(release) or spec)
+    before = _probe.snapshot() if _probe else None
+    result = _ctl.deploy(version, broken_work=broken, factory=factory, replicas=spec.replicas,
+                         canary=plan, strategy=strategy, release=release)
+    if _probe and before and _ctl.current_version:
+        ok, failed = (a - b for a, b in zip(_probe.snapshot(), before))
+        _store.event(result["id"], f"traffic through the proxy during this deploy: "
+                                   f"{ok} ok, {failed} failed")
+        result = {**result, "traffic": {"ok": ok, "failed": failed}}
+    try:
+        _prune()
+    except OSError:
+        pass                       # disk housekeeping must never fail a deploy
+    return {k: v for k, v in result.items() if k != "spec_json"}
+
+
 def default_canary() -> Canary:
     """The canary plan from CANARY_* settings, for deploys whose spec has none."""
     try:
@@ -130,7 +200,7 @@ def _adopter():
 
 def _restore_in_background():
     try:
-        _restore.update(_ctl.restore())
+        _restore.update(_ctl.restore(resolve=_resolve_release))
     except Exception as e:  # noqa: BLE001
         _restore.update({"action": "failed", "note": str(e)})
 
@@ -227,31 +297,98 @@ def deploy(body: DeployBody):
     if _ctl.canary_running():
         raise HTTPException(status_code=409, detail="a canary release is in progress; promote "
                                                     "or abort it first")
-    try:
-        factory, replicas, _, spec_canary = _spec_factory()
-        if body.strategy == "rolling":
-            plan = None
-        elif body.strategy == "canary":
-            plan = spec_canary or default_canary()
+    with _release_lock:
+        try:
+            spec, spec_canary = _current_spec(flaky=body.flaky)
+            if body.strategy == "rolling":
+                plan = None
+            elif body.strategy == "canary":
+                plan = spec_canary or default_canary()
+            else:
+                plan = spec_canary
+        except SpecError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+        _version_counter["n"] += 1
+        version = body.version or f"v{_version_counter['n']}"
+        # Copy the app folder now: this release keeps running this exact code, even if
+        # the folder changes later (git pull of a bad build, a half-finished edit).
+        try:
+            release = (releases.snapshot(spec, version, cfg.releases_dir)
+                       if spec.release.snapshot else releases.unpinned(spec))
+        except ReleaseError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+        # A "broken" build is READY (health ok) but its critical path 500s: exactly the
+        # case that passes CI and readiness yet must be caught post-deploy and rolled back.
+        return jsonable_encoder(_run_deploy(version, spec, release, plan, broken=body.broken))
+
+
+class RollbackBody(BaseModel):
+    # Which release to go back to: a deployment id, or the newest successful deploy of
+    # a version label. Neither -> the newest successful release before the current one.
+    id: int | None = Field(default=None, ge=1)
+    version: str | None = Field(default=None, max_length=64)
+
+
+def _rollback_target(body: RollbackBody) -> dict:
+    if body.id is not None:
+        row = _store.get_deploy(body.id)
+        if not row or row["status"] != "deployed":
+            raise HTTPException(status_code=404, detail=f"deploy #{body.id} is not a successful "
+                                                        "release")
+    else:
+        rows = _store.releases(500)
+        if body.version is not None:
+            row = next((r for r in rows if r["version"] == body.version), None)
+            if not row:
+                raise HTTPException(status_code=404, detail=f"no successful release of "
+                                                            f"{body.version!r}")
         else:
-            plan = spec_canary
-    except SpecError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from None
-    if body.flaky and not cfg.deploy_spec:
-        factory = flaky_pod_factory(3)
-    _version_counter["n"] += 1
-    version = body.version or f"v{_version_counter['n']}"
-    # A "broken" build is READY (health ok) but its critical path 500s: exactly the
-    # case that passes CI and readiness yet must be caught post-deploy and rolled back.
-    before = _probe.snapshot() if _probe else None
-    result = _ctl.deploy(version, broken_work=body.broken, factory=factory, replicas=replicas,
-                         canary=plan)
-    if _probe and before and _ctl.current_version:
-        ok, failed = (a - b for a, b in zip(_probe.snapshot(), before))
-        _store.event(result["id"], f"traffic through the proxy during this deploy: "
-                                   f"{ok} ok, {failed} failed")
-        result = {**result, "traffic": {"ok": ok, "failed": failed}}
-    return jsonable_encoder(result)
+            row = next((r for r in rows if r["version"] != _ctl.current_version), None)
+            if not row:
+                raise HTTPException(status_code=404, detail="no earlier successful release to "
+                                                            "roll back to")
+    if not row.get("spec_json"):
+        raise HTTPException(status_code=409, detail=(
+            f"deploy #{row['id']} ({row['version']}) ran before releases were recorded, so it "
+            "cannot be started again exactly; deploy that code with `deploy` instead"))
+    if not releases.available(row):
+        raise HTTPException(status_code=410, detail=(
+            f"the files of deploy #{row['id']} ({row['version']}) were pruned; only the "
+            "newest release.keep releases are kept on disk"))
+    return row
+
+
+@app.post("/api/rollback", dependencies=[Depends(require_token)])
+def rollback(body: RollbackBody | None = None):
+    """Start an earlier successful release again, from its own code snapshot and spec,
+    with the usual readiness -> smoke -> switch safety (rolls back if it fails)."""
+    body = body or RollbackBody()
+    if _ctl.canary_running():
+        raise HTTPException(status_code=409, detail="a canary release is in progress; abort it "
+                                                    "instead")
+    with _release_lock:
+        row = _rollback_target(body)
+        spec = releases.load(row)
+        _store.event(None, f"rollback requested: back to {row['version']} (the release of "
+                           f"deploy #{row['id']})", kind="release")
+        result = _run_deploy(row["version"], spec, _release_of(row), None, strategy="rollback")
+        return jsonable_encoder({**result, "from_deploy": row["id"]})
+
+
+def _release_rows(limit: int = 20) -> list[dict]:
+    rows = _store.releases(limit)
+    current = rows[0]["id"] if rows else None
+    return [{"id": r["id"], "version": r["version"], "strategy": r["strategy"],
+             "started_at": r["started_at"], "finished_at": r["finished_at"],
+             "snapshot": bool(r.get("release_path")), "bytes": r.get("release_bytes"),
+             "available": releases.available(r), "current": r["id"] == current}
+            for r in rows]
+
+
+@app.get("/api/releases")
+def list_releases(limit: int = 20):
+    """Successful releases, newest first, and whether each can be rolled back to."""
+    return {"releases": jsonable_encoder(_release_rows(max(1, min(limit, 200))))}
 
 
 @app.post("/api/crash", dependencies=[Depends(require_token)])
@@ -285,4 +422,5 @@ def status():
             "traffic": ({"ok": _probe.ok, "failed": _probe.failed,
                          "last_error": _probe.last_error} if _probe else None),
             "history": jsonable_encoder(_store.history(12)),
+            "releases": jsonable_encoder(_release_rows(8)),
             "events": jsonable_encoder(_store.recent_events(30))}
