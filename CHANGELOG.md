@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Immutable releases and rollback**: every deploy copies the app folder into
+  `RELEASES_DIR/<timestamp>-<version>` and runs from the copy; the spec it ran with is
+  stored with the deployment. `python -m app releases` lists them, `python -m app
+  rollback [--to VERSION | --id N]` (and `POST /api/rollback`, and a "Roll back here"
+  button in the new dashboard Releases panel) starts an earlier release again through
+  readiness and the smoke test. `release:` in `deploy.yaml` sets `keep` (5), `exclude`,
+  `max_mb` (500) or `snapshot: false`. The container smoke test in CI now rolls back too.
 - **Canary releases**: `canary:` in `deploy.yaml` or `deploy --canary` sends a growing
   slice of users (default steps 10% then 50%) to the new version after it passes the
   smoke test. The proxy splits by a sticky `canary_bucket` cookie and counts requests and
@@ -18,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 - Deployment history shows how each version was released (rolling, canary, restore).
 
 ### Fixed
+- Self-healing and restore after a restart started replicas from the app folder as it
+  was at that moment, so after a rolled-back deploy (or any edit) a "v1" replica could
+  run the broken new code. They now start the recorded release.
 - The proxy merged repeated response headers such as several `Set-Cookie` lines into one
   comma-joined line, which broke cookies. They are now forwarded separately.
 

@@ -10,7 +10,7 @@ Renaming is an open decision for Shreyash (see Open decisions).
 
 **Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, a smoke
 test on your critical path, canary releases judged on real error rates, automatic rollback,
-and self-healing, with a dashboard that shows
+one-command rollback to any recent release, and self-healing, with a dashboard that shows
 the number of failed requests (it should be 0).
 
 **Problem:** Small apps on a single server are usually deployed with "stop, pull, start",
@@ -25,6 +25,7 @@ server, and students who want to understand how rolling deploys actually work.
 |---|---|---|
 | [kamal-proxy](https://github.com/basecamp/kamal-proxy) (MIT) | "a tiny HTTP proxy, designed to make it easy to coordinate zero-downtime deployments"; health checks `GET /up` once per second, routes new traffic once healthy, waits for the old instance to drain | Needs Docker and Kamal; health check only. We add a smoke test on business paths, auto-rollback, runtime self-healing, and run plain processes. |
 | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting. |
+| [Kamal](https://kamal-deploy.org/docs/commands/rollback) rollback | `kamal rollback VERSION` restarts an old container still on the host, "Nothing needs to be downloaded"; old containers "pruned after 3 days" | Same idea without Docker: a copy of the app folder per release, kept by count (`keep`, default 5), started through readiness and smoke test. |
 | [Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis) | Kubernetes progressive delivery; a failed analysis "causes the Rollout to abort, setting the canary weight back to zero" | Needs a cluster and a metrics provider. We do the same gate on one box with counters from our own proxy. |
 | [Helm](https://www.cncf.io/announcements/2020/04/30/cloud-native-computing-foundation-announces-helm-graduation/) + Kubernetes | Package manager and rollouts on a cluster | Requires a cluster. Also the source of our naming conflict. |
 
@@ -39,36 +40,41 @@ few deploys, no extra service. The old requirement, an idle Postgres, was about 
 across its processes for a 7.8 MB database. No LLM or paid API calls, so a user's cost is
 only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB per replica.)
 
+**Disk for release copies (measured 2026-12-15):** 2 KB per release for `examples/hello`.
+A real app costs its folder size times `keep` (default 5), minus excluded folders;
+`max_mb` (default 500) refuses a deploy before it can fill the disk.
+
 ## Executive status
 
-| Seat | Status (2026-12-14) | Top risk |
+| Seat | Status (2026-12-15) | Top risk |
 |---|---|---|
-| CEO | Canary releases close the "sometimes broken build" gap | No users yet; name conflict |
-| CPO | Dashboard shows the canary split, both error rates, Promote/Abort | Canary judges errors only, not latency |
-| CTO | 87 tests on SQLite and Postgres; deploy lock split so self-healing runs during a canary | Single host; canary replicas orphaned if the deployer dies mid-canary |
-| CISO | Promote/abort behind the token; deps clean | Private vulnerability reporting still disabled |
-| COO | CLI `--canary`/`--no-canary`, `canary promote/abort` | No tagged release; no GitHub Action deploy step |
-| CMO | LAUNCH.md drafted; README has measured canary numbers and a real screenshot | Launch blocked on name and release |
-| CFO | No new services; canary overlap bounded by steps x step_seconds | Memory peak on a small VPS during long canaries |
-| GC | No new dependencies; routing cookie holds only a number 0 to 99 | "Helm" is a CNCF project name in the same field |
+| CEO | Rollback shipped; "a bad version never takes traffic" holds after heals and reboots again | No users yet; name conflict |
+| CPO | Releases panel with "Roll back here"; `rollback` CLI | Canary judges errors only, not latency |
+| CTO | 101 tests on SQLite and Postgres; replicas run from per-release copies | Single host; data outside the app folder is not versioned |
+| CISO | Rollback behind the token; pruning only deletes folders we created | Private vulnerability reporting still disabled |
+| COO | Container smoke test in CI now rolls back too | No tagged release; no GitHub Action deploy step (next) |
+| CMO | README has the measured repro (3 of 6 requests 500, now 0) and a real screenshot | Launch blocked on name and release |
+| CFO | Copies bounded by `keep` and `max_mb`; 2 KB each for the example | Big app folders times `keep` on a small VPS disk |
+| GC | No new dependencies; ideas from Capistrano/Kamal docs, no code copied | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] GitHub Action step `deploy` example: CI job that deploys (canary or rolling) and fails on rollback. (COO)
-2. [ ] Deploy history detail page with per-deploy traffic numbers and one-click rollback to any previous version. (CPO)
-3. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO)
-4. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO)
-5. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version), reusing the new per-replica counters. (CTO)
+1. [ ] GitHub Action step `deploy` example: CI job that deploys (canary or rolling) and fails on rollback. (COO) Next.
+2. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO)
+3. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO)
+4. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version), reusing the per-replica counters. (CTO)
+5. [ ] Per-deploy detail page: events, traffic numbers and the spec diff against the previous release. (CPO)
 6. [ ] Clean up canary replicas left by a deployer that died mid-canary. (CTO)
 7. [ ] Contributor kit: CODE_OF_CONDUCT and 3-5 good first issues (templates done). (COO/CMO)
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
 10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
-11. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
-12. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-13. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-14. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-15. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+11. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
+12. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+13. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+14. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+15. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+16. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -114,6 +120,9 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
 - Show HN guidelines: https://news.ycombinator.com/showhn.html (read 2026-12-14)
 - r/selfhosted rules via mirror https://axebps-redlib.hf.space/r/selfhosted/wiki/rules (read 2026-12-14, date of copy unknown)
 - r/devops weekly self-promotion thread via mirror https://r.datuan.dev/r/devops (read 2026-12-14; live rules page not read)
+- Kamal rollback docs: rollback to "a previous image", "Nothing needs to be downloaded from the registry", old containers "pruned after 3 days": https://kamal-deploy.org/docs/commands/rollback (stored copy of the Kamal 2.12.0 docs, read 2026-12-15)
+- Capistrano configuration, `:keep_releases` default 5, "The last `n` releases are kept for possible rollbacks": https://capistranorb.com/documentation/getting-started/configuration/ (read 2026-12-15)
+- Capistrano structure, "`current` is a symlink pointing to the latest release": https://capistranorb.com/documentation/getting-started/structure (read 2026-12-15)
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
 ## Decision Log
@@ -131,3 +140,7 @@ only the host they already run. (2026-12-09 numbers: 86 MB control plane, 48 MB 
   canary releases with an error-rate gate vs stable: a flaky build failed 0.3% of requests
   as a canary vs 33% as a plain rolling deploy. COO wanted the GitHub Action deploy step
   first; it is next. Bundled LAUNCH.md drafts and a Set-Cookie forwarding fix.
+- **2026-12-15 14:10** Fourth meeting ([minutes](meetings/2026-12-15-1410.md)). Found that
+  self-healing after a rolled-back deploy restarted "v1" with the broken new code (3 of 6
+  requests 500). Shipped immutable per-release copies plus rollback (API, CLI, dashboard).
+  COO wanted the GitHub Action deploy step; it is next.

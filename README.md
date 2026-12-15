@@ -56,6 +56,14 @@ deploy. If the new version fails readiness or the smoke test, the command exits 
 old version keeps serving, and nothing changed for users. Check a spec without deploying:
 `python -m app validate deploy.yaml`.
 
+Every deploy runs from its own copy of your app folder, so going back is one command:
+
+```bash
+python -m app releases                 # successful releases, which one is serving
+python -m app rollback                 # back to the release before the current one
+python -m app rollback --to 3f2c1ab    # or a specific version (or --id N)
+```
+
 ## Zero downtime, measured
 
 The traffic proxy (`app/proxy.py`) is the one address users hit. It round-robins over the
@@ -133,6 +141,45 @@ error rate is judged, not latency. If the deployer restarts mid-canary, the depl
 marked interrupted and the stable version is restored; the canary replicas are left
 running until you stop them.
 
+## Immutable releases and one-command rollback
+
+Replicas used to run straight from your app folder. That hid a nasty bug, reproduced on
+2026-12-15 with `examples/hello`: deploy `v1`, `git pull` a broken build, deploy `v2`
+(the smoke test fails, `v2` is rolled back, `v1` keeps serving), then one `v1` replica
+crashes. Self-healing restarted it **from the folder, with the broken code, still
+labeled `v1`**: 3 of the next 6 requests returned 500 while the dashboard said "v1, 2/2
+healthy". A reboot did the same to every replica. And there was no way back to an older
+version at all.
+
+Now each deploy copies the folder (`cwd` of `deploy.yaml`) to
+`RELEASES_DIR/<timestamp>-<version>` and starts the replicas from that copy, the same idea
+as Capistrano's `releases/` folders. The spec it ran with (command, env, probes) is stored
+with the deployment. Self-healing, restore after a restart and rollback all start that
+exact copy. Same run after the change: **6 of 6 requests returned 200** after the heal.
+
+```yaml
+# deploy.yaml (all optional, these are the defaults)
+release:
+  snapshot: true       # false: run from the folder in place, like before (no exact rollback)
+  keep: 5              # successful releases kept on disk; older copies are deleted
+  max_mb: 500          # refuse to deploy a folder bigger than this
+  exclude: [.git, .data, __pycache__, "*.pyc", .venv, venv, .pytest_cache, .mypy_cache, .ruff_cache, .DS_Store]
+```
+
+A rollback is a normal deploy of the old copy: new replicas, readiness, smoke test, then
+the switch, so if the old release no longer works (say the database schema moved on), it
+is rolled back and what is serving keeps serving. The dashboard has a **Releases** panel
+with a "Roll back here" button per release. Measured on 2026-12-15 with `examples/hello`:
+each copy is 2 KB on disk, and `rollback --to v1` took 1.9 s end to end with 2 replicas.
+
+<p align="center"><img src="docs/releases.png" alt="Releases panel: v3 serving, earlier releases v1 and v3 each with a Roll back here button" width="45%" /></p>
+
+Limits, honestly: only what is inside the app folder is copied. Absolute paths in
+`command`, a virtualenv outside the folder, or a database are not versioned. Excluded
+folders (such as `.venv`) are not in the copy, so an app that needs them must not exclude
+them or must live outside the folder. Deploys from before this version have no copy and
+cannot be rolled back to exactly (the API says so with HTTP 409).
+
 ## Survives restarts of the deployer itself
 
 The deployer records the live replica set (version, port, pid, command) on every switch.
@@ -169,6 +216,7 @@ regression test).
 | Canary release | % steps with a sticky per-user split, automatic rollback on error rate vs stable | percentage or allowlist "rollout" split by a `kamal-rollout` cookie; you observe and adjust it yourself (per a [third-party summary of its code](https://www.greptile.com/grepository/basecamp/kamal-proxy/docs/traffic-controls), not verified against upstream docs) | not covered in its zero-downtime docs |
 | Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
 | Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
+| Roll back to an earlier version | `rollback` starts any of the last `keep` releases from its own copy, through readiness and smoke test | `kamal rollback VERSION` restarts an old container still on the host; old containers are pruned after 3 days by default ([docs](https://kamal-deploy.org/docs/commands/rollback)) | not covered in its zero-downtime docs |
 | Audit trail + dashboard | SQLite (default) or Postgres history, live timeline | CLI | CLI |
 
 Kamal and Dokku are mature and production-proven; this project is small and single-host.
@@ -262,7 +310,9 @@ an **initial deploy failure** leaving nothing running; **self-healing** restarti
 replica back to full health; that history/events are recorded; the **proxy** (round robin,
 failover, 502/503/413, header forwarding); **spec** validation; **API** auth and input
 checks; **restart safety** (adopt, redeploy, partial survivors, failed restore, refusing
-processes that are not ours, the port-reuse regression); and the **end-to-end
+processes that are not ours, the port-reuse regression); **releases** (copy, exclude, size
+limit, pruning only our own folders, old database upgrade, rollback API errors, and real
+processes proving self-healing, restore and rollback run the recorded code); and the **end-to-end
 zero-downtime** run above.
 
 ## Running locally
@@ -314,7 +364,8 @@ simulated (for lack of a cluster) is the *deploy target* — handled by the cont
 All settings are environment variables (see `.env.example`): `DATABASE_URL` (default
 SQLite at `.data/deploy.db`), `RESTORE_ON_BOOT` (1), `API_PORT`
 (8097), `PROXY_PORT` (8098), `DEPLOY_SPEC`, `DRAIN_SECONDS`, `READINESS_TIMEOUT`,
-`SMOKE_ATTEMPTS`, `LIVENESS_INTERVAL`, `TRAFFIC_PROBE_INTERVAL`, and `DEPLOY_API_TOKEN`.
+`SMOKE_ATTEMPTS`, `LIVENESS_INTERVAL`, `TRAFFIC_PROBE_INTERVAL`, `RELEASES_DIR`
+(`.data/releases`, `/data/releases` in Docker), and `DEPLOY_API_TOKEN`.
 If you expose the control plane beyond localhost, set `DEPLOY_API_TOKEN`; see
 [SECURITY.md](SECURITY.md).
 
