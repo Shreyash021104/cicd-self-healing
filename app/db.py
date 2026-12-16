@@ -130,6 +130,11 @@ class _BaseStore:
                LEFT JOIN deployments d ON d.id = e.deploy_id
                ORDER BY e.id DESC LIMIT %s""", (limit,), "all")
 
+    def events_for(self, deploy_id: int, limit: int = 200) -> list[dict]:
+        """One deploy's events, oldest first: the story a CI job summary shows."""
+        return self._run("SELECT * FROM events WHERE deploy_id=%s ORDER BY id LIMIT %s",
+                         (deploy_id, limit), "all")
+
     def last_deployed(self) -> Optional[dict]:
         """The most recent deploy that succeeded: what should be serving right now."""
         return self._run("SELECT * FROM deployments WHERE status='deployed' "

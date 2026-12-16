@@ -22,6 +22,10 @@ actually run; the numbers are from `tests/test_zero_downtime.py` and the README.
 - Rolling deploy with readiness probe, smoke test on your critical paths, automatic
   rollback. Zero-downtime test: about 1,500 to 2,100 requests per run through an upgrade, a
   rolled-back bad build and a crashed replica, 0 failed (several runs, 2026-12-09 and 2026-12-14).
+- Deploy from GitHub Actions (new 2026-12-16): the action uploads the app folder as a
+  .tar.gz over HTTPS with a token, no SSH key on the runner, no pip install. A good upload
+  of examples/hello took 0.8 s; a broken one was rolled back by the smoke test in 1.7 s
+  and failed the step, while the proxy kept answering 200. CI runs the real action.
 - Control: a naive stop-then-start deploy in the same harness failed 392 of 665 requests.
 - Canary releases (new 2026-12-14): sticky per-user split (cookie bucket 0 to 99), steps
   like 10% then 50%, rollback when the canary's error rate is more than 5 points above

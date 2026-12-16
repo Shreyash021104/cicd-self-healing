@@ -21,6 +21,7 @@ import shutil
 import time
 from pathlib import Path
 
+from . import bundle
 from .spec import Spec
 
 # Only folders we created are ever deleted, even if RELEASES_DIR points somewhere shared.
@@ -87,6 +88,33 @@ def snapshot(spec: Spec, version: str, root: str | Path) -> dict:
     os.rename(tmp, final)            # a half-copied release is never visible
     pinned = spec.model_copy(update={"cwd": str(final)})
     return {"spec_json": pinned.model_dump_json(), "path": str(final), "bytes": total["bytes"]}
+
+
+def from_bundle(spec: Spec, version: str, root: str | Path, fileobj, digest: str = "") -> dict:
+    """Like ``snapshot`` but the code comes from an uploaded bundle (app/bundle.py)
+    instead of the folder on this machine. The bundle is the contents of ``spec.cwd``:
+    the command, env and probes still come from the deploy.yaml on the server."""
+    root = Path(root).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    name = f"{int(time.time() * 1000)}-{version}"
+    final = root / name
+    tmp = root / f".tmp-{name}"
+    tmp.mkdir()
+    try:
+        info = bundle.unpack(fileobj, tmp, max_bytes=int(spec.release.max_mb * 1024 * 1024))
+    except bundle.BundleError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise ReleaseError(str(e)) from None
+    except OSError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise ReleaseError(f"cannot unpack the bundle: {e.strerror or e}") from None
+    os.rename(tmp, final)            # a half-unpacked release is never visible
+    pinned = spec.model_copy(update={"cwd": str(final)})
+    short = f", sha256 {digest[:12]}" if digest else ""
+    return {"spec_json": pinned.model_dump_json(), "path": str(final), "bytes": info["bytes"],
+            "files": info["files"],
+            "source": f"code uploaded: {info['files']} files, "
+                      f"{max(1, round(info['bytes'] / 1024))} KB{short}"}
 
 
 def unpinned(spec: Spec) -> dict:

@@ -1,0 +1,52 @@
+# Copy to .github/workflows/deploy.yml in YOUR app's repository.
+#
+# On every push to main: run your tests, then upload the app folder to your deployer,
+# which rolls it out with readiness -> smoke test -> (canary) -> switch, or rolls it
+# back. A rollback fails this job, so a red X on the commit means "this version is
+# not serving; the previous one still is".
+#
+# One-time setup on the server (see the README section "Deploy from GitHub Actions"):
+#   1. run the deployer with your deploy.yaml and DEPLOY_API_TOKEN set
+#   2. make the control API reachable over https (for example Caddy in front of :8097)
+# One-time setup on GitHub: Settings > Secrets and variables > Actions >
+#   DEPLOY_URL        e.g. https://deploy.example.com
+#   DEPLOY_API_TOKEN  the same token the deployer was started with
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One deploy at a time; a newer push waits instead of racing the running rollout.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production        # optional: GitHub environments add approvals and history
+    steps:
+      - uses: actions/checkout@v4
+
+      # ... your build and test steps here ...
+
+      - name: Deploy (rolls back automatically if the new version is unhealthy)
+        id: deploy
+        uses: Shreyash021104/cicd-self-healing@main   # pin a release tag or commit sha
+        with:
+          url: ${{ secrets.DEPLOY_URL }}
+          token: ${{ secrets.DEPLOY_API_TOKEN }}
+          path: .                    # what deploy.yaml's cwd holds on the server
+          # strategy: canary         # auto (default) | rolling | canary
+          # exclude: node_modules,*.log
+
+      - name: Show the result
+        if: always()
+        env:
+          STATUS: ${{ steps.deploy.outputs.status }}
+          VERSION: ${{ steps.deploy.outputs.version }}
+        run: echo "status=$STATUS version=$VERSION"

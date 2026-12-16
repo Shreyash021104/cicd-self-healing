@@ -149,6 +149,8 @@ class Controller:
                 dep_id = self.store.start_deploy(version, strategy)
                 if release:
                     self.store.set_release(dep_id, release)
+                    if release.get("source"):          # e.g. "code uploaded: 4 files ..."
+                        self.store.event(dep_id, release["source"], kind="release")
                 self.store.event(dep_id, f"rolling out {version} ({want} replicas)")
                 new_pods: list[Pod] = []
 

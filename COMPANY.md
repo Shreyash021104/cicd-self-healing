@@ -10,8 +10,8 @@ Renaming is an open decision for Shreyash (see Open decisions).
 
 **Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, a smoke
 test on your critical path, canary releases judged on real error rates, automatic rollback,
-one-command rollback to any recent release, and self-healing, with a dashboard that shows
-the number of failed requests (it should be 0).
+one-command rollback to any recent release, self-healing, and a GitHub Action that deploys
+on every push, with a dashboard that shows the number of failed requests (it should be 0).
 
 **Problem:** Small apps on a single server are usually deployed with "stop, pull, start",
 which drops requests and ships broken builds. Kubernetes fixes this but is heavy for one box.
@@ -27,6 +27,7 @@ server, and students who want to understand how rolling deploys actually work.
 | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting. |
 | [Kamal](https://kamal-deploy.org/docs/commands/rollback) rollback | `kamal rollback VERSION` restarts an old container still on the host, "Nothing needs to be downloaded"; old containers "pruned after 3 days" | Same idea without Docker: a copy of the app folder per release, kept by count (`keep`, default 5), started through readiness and smoke test. |
 | [Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis) | Kubernetes progressive delivery; a failed analysis "causes the Rollout to abort, setting the canary weight back to zero" | Needs a cluster and a metrics provider. We do the same gate on one box with counters from our own proxy. |
+| [dokku/github-action](https://github.com/dokku/github-action) | Deploys from GitHub Actions by git push over SSH; requires `ssh_private_key` "that has push access to the Dokku instance" | Our Action uploads the folder over HTTPS with an API token; no SSH key on the runner, job fails if the release rolled back, summary shows the event log. |
 | [Helm](https://www.cncf.io/announcements/2020/04/30/cloud-native-computing-foundation-announces-helm-graduation/) + Kubernetes | Package manager and rollouts on a cluster | Requires a cluster. Also the source of our naming conflict. |
 
 ## Business model
@@ -46,21 +47,21 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 
 ## Executive status
 
-| Seat | Status (2026-12-15) | Top risk |
+| Seat | Status (2026-12-16) | Top risk |
 |---|---|---|
-| CEO | Rollback shipped; "a bad version never takes traffic" holds after heals and reboots again | No users yet; name conflict |
-| CPO | Releases panel with "Roll back here"; `rollback` CLI | Canary judges errors only, not latency |
-| CTO | 101 tests on SQLite and Postgres; replicas run from per-release copies | Single host; data outside the app folder is not versioned |
-| CISO | Rollback behind the token; pruning only deletes folders we created | Private vulnerability reporting still disabled |
-| COO | Container smoke test in CI now rolls back too | No tagged release; no GitHub Action deploy step (next) |
-| CMO | README has the measured repro (3 of 6 requests 500, now 0) and a real screenshot | Launch blocked on name and release |
-| CFO | Copies bounded by `keep` and `max_mb`; 2 KB each for the example | Big app folders times `keep` on a small VPS disk |
-| GC | No new dependencies; ideas from Capistrano/Kamal docs, no code copied | "Helm" is a CNCF project name in the same field |
+| CEO | Deploy on push shipped; the product now covers CI to production | No users yet; name conflict |
+| CPO | Job summary with result, traffic and event log; outputs to branch on | Users must publish the control API over HTTPS themselves |
+| CTO | 120 tests on SQLite and Postgres; CI runs the real action against a real deployer | Canary judges errors only, not latency (next) |
+| CISO | Uploads need a configured token (403 otherwise); token never sent over plain http; safe extraction | The token now equals code execution; private vulnerability reporting still off |
+| COO | Action needs no installs; example workflow with `concurrency` and read-only permissions | `@main` moves: no tagged release to pin |
+| CMO | README section with a real run and a dokku comparison row | Launch blocked on name and release |
+| CFO | Upload and unpacked size capped by `release.max_mb`; 0.8 s per deploy of the example | Big app folders times `keep` on a small VPS disk |
+| GC | Standard library only; no third-party action code copied | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] GitHub Action step `deploy` example: CI job that deploys (canary or rolling) and fails on rollback. (COO) Next.
-2. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO)
+1. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO) Next.
+2. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
 3. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO)
 4. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version), reusing the per-replica counters. (CTO)
 5. [ ] Per-deploy detail page: events, traffic numbers and the spec diff against the previous release. (CPO)
@@ -69,12 +70,13 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
 10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
-11. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
-12. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
-13. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-14. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-15. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-16. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+11. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
+12. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
+13. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+14. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+15. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+16. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+17. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -104,6 +106,10 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
    `ghcr.io/shreyash021104/cicd-self-healing`. New packages start private; make it public
    in the package's settings so `docker pull` works without a login.
 4. **First release and launch timing.** LAUNCH.md has drafts to rewrite in your own words.
+   Tagging v1.1.0 also lets users pin the GitHub Action (`@v1.1.0`) instead of `@main`.
+5. **GitHub Marketplace listing for the action** (optional). `action.yml` has the name,
+   description and branding the Marketplace needs; publishing is done from a release and
+   requires your account to accept the Marketplace agreement.
 
 ## Sources
 
@@ -123,6 +129,10 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 - Kamal rollback docs: rollback to "a previous image", "Nothing needs to be downloaded from the registry", old containers "pruned after 3 days": https://kamal-deploy.org/docs/commands/rollback (stored copy of the Kamal 2.12.0 docs, read 2026-12-15)
 - Capistrano configuration, `:keep_releases` default 5, "The last `n` releases are kept for possible rollbacks": https://capistranorb.com/documentation/getting-started/configuration/ (read 2026-12-15)
 - Capistrano structure, "`current` is a symlink pointing to the latest release": https://capistranorb.com/documentation/getting-started/structure (read 2026-12-15)
+- dokku/github-action README, required inputs `git_remote_url` (SSH format) and `ssh_private_key` "that has push access to the Dokku instance": https://github.com/dokku/github-action (stored copy 2026-10-20, read 2026-12-16)
+- Dokku GitHub Actions docs, example step "Push to dokku" with `ssh_private_key`: https://dokku.com/docs/deployment/continuous-integration/github-actions/ (read 2026-12-16)
+- Python tarfile docs, `data` filter "disallows some dangerous features such as links to absolute paths or paths outside of the destination"; default filter since 3.14: https://docs.python.org/3/library/tarfile.html (read 2026-12-16)
+- GitHub workflow commands, job summary via `GITHUB_STEP_SUMMARY`, outputs via `GITHUB_OUTPUT`: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands (stored copy 2026-11-01, read 2026-12-16; the 1 MiB per-step summary limit was not verified against the page text)
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
 ## Decision Log
@@ -144,3 +154,7 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
   self-healing after a rolled-back deploy restarted "v1" with the broken new code (3 of 6
   requests 500). Shipped immutable per-release copies plus rollback (API, CLI, dashboard).
   COO wanted the GitHub Action deploy step; it is next.
+- **2026-12-16 06:10** Fifth meeting ([minutes](meetings/2026-12-16-0610.md)). CI could not
+  deploy: the server only ever copied its own folder. Shipped a GitHub Action that uploads
+  the code over HTTPS (no SSH key), fails the job on rollback and writes a job summary.
+  CTO wanted the canary latency gate; it is next. CISO made a configured token mandatory.

@@ -3,7 +3,8 @@
 A deployment controller — a **mini-Kubernetes rollout engine** — that ships new versions with a
 **rolling update**, gates each replica on a **readiness probe**, runs a **post-deploy smoke
 test**, and **automatically rolls back** if health checks fail — plus a **liveness monitor** that
-restarts any replica that crashes at runtime. Paired with real GitHub Actions CI.
+restarts any replica that crashes at runtime. Paired with real GitHub Actions CI, and a
+GitHub Action that deploys on every push and fails the job if the release was rolled back.
 
 <p align="center">
   <img src="docs/demo.gif" alt="A healthy rolling deploy, a zero-downtime upgrade, a broken build that gets auto-rolled-back by the smoke test, and a crashed replica that self-heals" width="100%" />
@@ -180,6 +181,68 @@ folders (such as `.venv`) are not in the copy, so an app that needs them must no
 them or must live outside the folder. Deploys from before this version have no copy and
 cannot be rolled back to exactly (the API says so with HTTP 409).
 
+## Deploy from GitHub Actions (no SSH key on the runner)
+
+Push to `main`, and the new version goes live only if it passes readiness, the smoke test
+and (if configured) the canary. If it does not, the job fails with a red X and the
+previous version keeps serving. The runner never needs SSH access to your server: it packs
+your app folder into a `.tar.gz` and uploads it to the deployer over HTTPS with your
+`DEPLOY_API_TOKEN`. The deployer unpacks it into a new release folder and rolls it out
+exactly like a local deploy, so rollback, self-healing and restore work the same.
+
+```yaml
+# .github/workflows/deploy.yml in YOUR repo (full file: examples/github-actions/deploy.yml)
+- uses: actions/checkout@v4
+- uses: Shreyash021104/cicd-self-healing@main   # pin a tag or commit sha in real use
+  with:
+    url: ${{ secrets.DEPLOY_URL }}              # https://deploy.example.com
+    token: ${{ secrets.DEPLOY_API_TOKEN }}
+    path: .                                     # what deploy.yaml's cwd holds on the server
+    # strategy: canary                          # auto (default) | rolling | canary
+```
+
+Server side, once: run the deployer with your `deploy.yaml` and a token, and put the
+control API behind HTTPS (for example Caddy: `deploy.example.com { reverse_proxy
+127.0.0.1:8097 }`). The command, env and probes always come from the `deploy.yaml` on the
+server; the upload only replaces the code. Outputs: `status` (`deployed` or
+`rolled_back`), `version` (default: the commit sha), `deploy-id`, `traffic-ok`,
+`traffic-failed`. The job summary shows the result table and the deploy's event log:
+
+```
+### Deploy bad5678: ROLLED BACK
+The new version was rolled back (smoke test failed). It never took all traffic; the previous version kept serving.
+| Requests through the proxy during the deploy | 6 ok, 0 failed |
+  code uploaded: 2 files, 2 KB, sha256 2e34cb0234db
+  smoke test FAILED — critical path broken — rolling back
+  rolled back — still serving abc1234
+```
+
+That is real output from a local run on 2026-12-16 with `examples/hello` (a good
+upload, a broken one where `/` returns 500, then the good one again): uploads took
+0.8 s and 1.7 s end to end, a client polling the proxy every 50 ms after the first
+deploy got 56 of 56 responses 200, and an identical folder packs to identical bytes (same
+sha256). CI runs this repo's own action against a real deployer on every PR (job
+`action`), so the action in `action.yml` is tested the way you use it.
+
+The same upload works from any CI or a laptop: `python -m app deploy --bundle . --url
+https://deploy.example.com` (token from `DEPLOY_API_TOKEN`), or `python3 -m app.remote`,
+which needs only the Python standard library.
+
+Safety: uploads are refused unless the deployer has `DEPLOY_API_TOKEN` set, because an
+upload is code that will run. The client refuses to send the token over plain `http` to
+anything but localhost (`allow-insecure-http: true` for a private network such as
+Tailscale). The server treats the archive as untrusted: Python's `data` extraction filter
+refuses `..` paths and links that point outside the release folder, and the unpacked size
+(`release.max_mb`) and file count (50,000) are checked before anything is written.
+
+<p align="center"><img src="docs/upload.png" alt="Dashboard timeline after three uploads: code uploaded with its sha256, a broken upload rolled back while abc1234 kept serving, then abc1235 deployed" width="85%" /></p>
+
+Limits, honestly: the runner must reach the control API, so it has to be published over
+HTTPS (or reachable over a VPN). Dependencies are not installed on the server for you:
+vendor them into the folder, or keep them outside it (a virtualenv referenced by an
+absolute path in `command`). There is no tagged release of the action yet, so `@main`
+moves; pin a commit sha.
+
 ## Survives restarts of the deployer itself
 
 The deployer records the live replica set (version, port, pid, command) on every switch.
@@ -217,6 +280,7 @@ regression test).
 | Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
 | Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
 | Roll back to an earlier version | `rollback` starts any of the last `keep` releases from its own copy, through readiness and smoke test | `kamal rollback VERSION` restarts an old container still on the host; old containers are pruned after 3 days by default ([docs](https://kamal-deploy.org/docs/commands/rollback)) | not covered in its zero-downtime docs |
+| Deploy from GitHub Actions | `uses: Shreyash021104/cicd-self-healing@main` uploads the code over HTTPS with a token; job fails on rollback | not checked | [`dokku/github-action`](https://github.com/dokku/github-action) does a git push over SSH; needs `ssh_private_key` "that has push access to the Dokku instance" |
 | Audit trail + dashboard | SQLite (default) or Postgres history, live timeline | CLI | CLI |
 
 Kamal and Dokku are mature and production-proven; this project is small and single-host.
@@ -332,7 +396,7 @@ On the dashboard: **Deploy healthy build** (watch the rolling update), **Deploy 
 
 ## The CI half (GitHub Actions)
 
-`.github/workflows/ci.yml` runs two jobs on every push/PR:
+`.github/workflows/ci.yml` runs three jobs on every push/PR:
 
 - **build-test** — **enforced** lint (`ruff`, fails the build on violations), a
   **dependency audit** (`pip-audit`, fails on known vulnerabilities), a compile check, and the
@@ -342,6 +406,10 @@ On the dashboard: **Deploy healthy build** (watch the rolling update), **Deploy 
   from a **multi-stage `Dockerfile`**, runs the container smoke test against it, and on pushes
   to `main` publishes the tested image to the **GitHub Container Registry**
   (`ghcr.io/<repo>:latest` and `:<sha>`), with layer caching.
+
+- **action** — starts a real deployer for `examples/hello`, then runs this repo's own
+  GitHub Action (`uses: ./`) twice: a good upload must deploy, and a broken one must roll
+  back, fail its step and leave the good version serving.
 
 So the "build → test → package → publish" half of a real CI/CD pipeline is genuinely here; what's
 simulated (for lack of a cluster) is the *deploy target* — handled by the controller below.
