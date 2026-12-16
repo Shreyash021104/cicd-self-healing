@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Deploy from GitHub Actions**: `action.yml` (use it as
+  `Shreyash021104/cicd-self-healing@<sha>`) packs the app folder, uploads it to the
+  deployer over HTTPS with `DEPLOY_API_TOKEN`, waits for the rollout and fails the job if
+  it rolled back. Outputs `status`, `version`, `deploy-id`, `traffic-ok`,
+  `traffic-failed`, plus a job summary with the event log. No SSH key, no `pip install`
+  on the runner. New `POST /api/deploy/bundle` (needs a configured token; safe tar
+  extraction with size and file-count limits), `GET /api/deploys/{id}` (one deploy and
+  its events), `python -m app deploy --bundle DIR` and the stdlib-only client
+  `python -m app.remote`. CI job `action` runs the action against a real deployer.
+  Example workflow in `examples/github-actions/deploy.yml`.
 - **Immutable releases and rollback**: every deploy copies the app folder into
   `RELEASES_DIR/<timestamp>-<version>` and runs from the copy; the spec it ran with is
   stored with the deployment. `python -m app releases` lists them, `python -m app

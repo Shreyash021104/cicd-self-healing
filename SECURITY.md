@@ -22,7 +22,15 @@ commit, steps to reproduce, and the impact you observed.
   `DEPLOY_API_TOKEN`; mutating endpoints then require `Authorization: Bearer <token>`.
 - The command that runs comes **only** from the `deploy.yaml` on disk. The API
   accepts a version label (validated: letters, digits, `.`, `_`, `-`) and never a
-  command or environment variables, so an API caller cannot run arbitrary programs.
+  command or environment variables.
+- **Code uploads** (`POST /api/deploy/bundle`, used by the GitHub Action and
+  `deploy --bundle`) replace the app's code, so whoever holds `DEPLOY_API_TOKEN` can run
+  code as the deployer's user. Treat the token like an SSH key: store it as a CI secret,
+  rotate it if it leaks. Uploads are refused (403) when no token is configured, even on
+  localhost. The client refuses to send the token over plain `http` except to localhost.
+  Archives are unpacked with Python's `data` extraction filter (no `..` paths, no links
+  outside the release folder, no device files), and the unpacked size
+  (`release.max_mb`) and file count are checked before anything is written.
 - In the container both servers listen on `0.0.0.0` so Docker can publish them;
   `compose.yaml` publishes them on `127.0.0.1` only. The deployer prints a warning at
   start when the control API listens on a non-loopback address without a token. The
