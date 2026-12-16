@@ -2,12 +2,13 @@
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from starlette.testclient import TestClient
 
-from app.proxy import CANARY_COOKIE, TrafficStats, make_proxy
+from app.proxy import CANARY_COOKIE, LATENCY_BUCKETS, TrafficStats, make_proxy, quantile
 
 
 def _upstream(name: str):
@@ -19,6 +20,8 @@ def _upstream(name: str):
                 "body": self.rfile.read(n).decode() if n else "",
                 "xff": self.headers.get("x-forwarded-for"),
             }).encode()
+            if self.path == "/slow":
+                time.sleep(0.12)
             code = 500 if self.path == "/fail" else 201 if self.command == "POST" else 200
             self.send_response(code)
             if self.path == "/cookies":
@@ -179,3 +182,50 @@ def test_dead_canary_fails_over_to_stable_and_counts_the_error(ups):
         r = c.get("/", headers=_ck("0"))
     assert r.status_code == 200 and r.headers["x-served-by"] == "v1"
     assert stats.snapshot()[dead] == (1, 1)
+
+
+def test_quantile_interpolates_inside_the_bucket_like_prometheus():
+    n = len(LATENCY_BUCKETS) + 1
+    assert quantile([0] * n, 0.95) is None
+    h = [0] * n
+    i = LATENCY_BUCKETS.index(0.25)
+    h[i] = 100                                      # all 100 answers in one bucket
+    lo = LATENCY_BUCKETS[i - 1]
+    assert quantile(h, 0.95) == pytest.approx(lo + (0.25 - lo) * 0.95)
+    h = [0] * n
+    h[0] = 90                                       # 90 fast (<= 5 ms)
+    h[LATENCY_BUCKETS.index(0.5)] = 10              # 10 in (0.4, 0.5]
+    assert quantile(h, 0.5) <= 0.005                # median is fast
+    assert 0.4 < quantile(h, 0.95) <= 0.5           # p95 lands in the slow bucket
+    h = [0] * n
+    h[-1] = 5                                       # only the +Inf bucket
+    assert quantile(h, 0.95) == LATENCY_BUCKETS[-1]
+
+
+def test_stats_record_latency_histogram_and_diff():
+    stats = TrafficStats()
+    stats.record(1, False, 0.003)
+    stats.record(1, False, 0.3)
+    stats.record(1, True, None)                     # refused: counted, not timed
+    base = stats.latency_snapshot()
+    stats.record(1, False, 0.3)
+    assert stats.snapshot()[1] == (4, 1)
+    hist, total = stats.latency_snapshot()[1]
+    assert sum(hist) == 3 and total == pytest.approx(0.603)
+    diff = TrafficStats.latency_delta(stats.latency_snapshot(), base, [1, 2])
+    assert sum(diff) == 1 and diff[LATENCY_BUCKETS.index(0.3)] == 1
+
+
+def test_proxy_times_every_answer(ups):
+    a, b = ups
+    stats = TrafficStats()
+    pa, pb = a.server_address[1], b.server_address[1]
+    with TestClient(make_proxy(lambda: [], routes=_split(pa, pb, 50), stats=stats)) as c:
+        for _ in range(3):
+            c.get("/", headers=_ck("99"))           # stable, fast
+        c.get("/slow", headers=_ck("1"))            # canary, about 120 ms
+    lat = stats.latency_snapshot()
+    fast_p95 = quantile(lat[pa][0], 0.95)
+    slow_p95 = quantile(lat[pb][0], 0.95)
+    assert sum(lat[pa][0]) == 3 and sum(lat[pb][0]) == 1
+    assert fast_p95 < 0.1 and 0.1 < slow_p95 <= 0.25 and lat[pb][1] >= 0.12

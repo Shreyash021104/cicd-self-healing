@@ -26,8 +26,11 @@ class Feeder:
     """Simulates users while a canary runs: for every routed request, record an
     error with the given rate for the canary or the stable replicas."""
 
-    def __init__(self, ctl, canary_error_every=0, stable_error_every=0, per_tick=4):
+    def __init__(self, ctl, canary_error_every=0, stable_error_every=0, per_tick=4,
+                 canary_seconds=None, stable_seconds=None):
         self.ctl, self.ce, self.se, self.per_tick = ctl, canary_error_every, stable_error_every, per_tick
+        # How long each simulated answer took (None: not timed, latency is not judged).
+        self.cs, self.ss = canary_seconds, stable_seconds
         self.stop = threading.Event()
         self.t = threading.Thread(target=self._run, daemon=True)
         self.n = 0
@@ -37,9 +40,9 @@ class Feeder:
             stable, canary, _ = self.ctl.routes()
             for _ in range(self.per_tick):
                 self.n += 1
-                for every, group in ((self.ce, canary), (self.se, stable)):
+                for every, secs, group in ((self.ce, self.cs, canary), (self.se, self.ss, stable)):
                     for _v, port in group:
-                        self.ctl.stats.record(port, bool(every) and self.n % every == 0)
+                        self.ctl.stats.record(port, bool(every) and self.n % every == 0, secs)
             time.sleep(0.005)
 
     def __enter__(self):
@@ -177,3 +180,96 @@ def test_spec_canary_section():
             parse_spec(f"command: x\ncanary: {{steps: {bad}}}\n")
     with pytest.raises(SpecError, match="canary.max_error_rate"):
         parse_spec("command: x\ncanary: {max_error_rate: 2}\n")
+
+
+# ── Latency gate ──────────────────────────────────────────────────────────────
+
+def test_slow_canary_is_rolled_back_on_p95_latency(ctl, store):
+    # No errors at all: only the latency gate can catch this build.
+    v1 = ctl.pods
+    with Feeder(ctl, canary_seconds=0.3, stable_seconds=0.004):
+        r = ctl.deploy("v2", canary=Canary(**{**FAST, "step_seconds": 5}))
+    assert r["status"] == "rolled_back", r["note"]
+    assert "p95 latency" in r["note"] and "above the limit" in r["note"]
+    lat = r["canary"]["latency"]
+    assert lat["stable_p95_ms"] < 5 and 250 < lat["canary_p95_ms"] <= 500
+    assert lat["limit_ms"] == pytest.approx(lat["stable_p95_ms"] + 25, abs=0.2)
+    assert r["canary"]["canary"][1] == 0                          # zero errors
+    assert ctl.current_version == "v1" and ctl.pods is v1
+    msgs = [e["message"] for e in store.recent_events(40)]
+    assert any(m.startswith("canary latency: p95 ") for m in msgs)
+
+
+def test_small_slowdown_within_slack_passes(ctl):
+    # 4 ms -> 20 ms is 5x slower but only 16 ms more: under the 25 ms slack.
+    with Feeder(ctl, canary_seconds=0.02, stable_seconds=0.004):
+        r = ctl.deploy("v2", canary=Canary(**FAST))
+    assert r["status"] == "deployed", r["note"]
+    assert r["canary"]["latency"]["canary_p95_ms"] <= 25
+
+
+def test_shared_slowdown_does_not_blame_the_canary(ctl):
+    # The database is slow for everyone: both groups at about 300 ms -> passes.
+    with Feeder(ctl, canary_seconds=0.3, stable_seconds=0.3):
+        r = ctl.deploy("v2", canary=Canary(**FAST))
+    assert r["status"] == "deployed", r["note"]
+
+
+def test_absolute_ceiling_fails_even_when_stable_is_as_slow(ctl):
+    plan = Canary(**{**FAST, "step_seconds": 5, "max_p95_ms": 200})
+    with Feeder(ctl, canary_seconds=0.3, stable_seconds=0.3):
+        r = ctl.deploy("v2", canary=plan)
+    assert r["status"] == "rolled_back" and "above the limit 200 ms" in r["note"], r["note"]
+
+
+def test_latency_gate_can_be_turned_off(ctl):
+    plan = Canary(**{**FAST, "max_p95_increase": None})
+    with Feeder(ctl, canary_seconds=0.3, stable_seconds=0.004):
+        r = ctl.deploy("v2", canary=plan)
+    assert r["status"] == "deployed" and r["canary"]["latency"]["limit_ms"] is None
+
+
+def test_latency_needs_min_requests_before_it_judges(ctl):
+    # One slow answer must not decide a release: under min_requests, no p95 at all.
+    plan = Canary(**{**FAST, "min_requests": 10**6})
+    with Feeder(ctl, canary_seconds=0.3, stable_seconds=0.004, per_tick=1):
+        r = ctl.deploy("v2", canary=plan)
+    assert r["status"] == "deployed"
+    assert r["canary"]["latency"]["canary_p95_ms"] is None
+
+
+def test_spec_latency_fields():
+    c = parse_spec("command: x\ncanary: {steps: [10]}\n").canary
+    assert c.max_p95_increase == 0.5 and c.latency_slack_ms == 25 and c.max_p95_ms is None
+    assert "p95 at most +50% over stable" in c.describe()
+    c = parse_spec("command: x\ncanary: {max_p95_increase: null, max_p95_ms: 800}\n").canary
+    assert c.latency_limit_ms(10.0) == 800 and c.latency_limit_ms(None) == 800
+    assert Canary(max_p95_increase=None).latency_limit_ms(10.0) is None
+    assert Canary().latency_limit_ms(100.0) == 150.0            # +50% beats +25 ms
+    assert Canary().latency_limit_ms(10.0) == 35.0              # slack beats +50%
+    with pytest.raises(SpecError, match="canary.max_p95_ms"):
+        parse_spec("command: x\ncanary: {max_p95_ms: 0}\n")
+
+
+def test_retired_replicas_counters_are_dropped(ctl):
+    old = [p.port for p in ctl.pods]
+    for port in old:
+        ctl.stats.record(port, False, 0.004)
+    assert ctl.deploy("v2")["status"] == "deployed"            # old replicas retired
+    assert not any(p in ctl.stats.snapshot() or p in ctl.stats.latency_snapshot() for p in old)
+
+    seen = {}
+
+    def record_then_abort():
+        while not ctl.canary_running():
+            time.sleep(0.01)
+        seen["ports"] = [port for _, port in ctl.routes()[1]]
+        for port in seen["ports"]:
+            ctl.stats.record(port, False, 0.3)
+        ctl.canary_command("abort")
+    t = threading.Thread(target=record_then_abort)
+    t.start()
+    r = ctl.deploy("v3", canary=Canary(**{**FAST, "step_seconds": 30}))
+    t.join()
+    assert r["status"] == "rolled_back" and seen["ports"]
+    assert not any(p in ctl.stats.latency_snapshot() for p in seen["ports"])

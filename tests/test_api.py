@@ -169,3 +169,48 @@ def test_bad_canary_settings_are_a_400(client_for):
     with client_for(canary_steps="80,20") as c:
         r = c.post("/api/deploy", json={"strategy": "canary"})
         assert r.status_code == 400 and "CANARY_" in r.json()["detail"]
+
+
+def test_metrics_endpoint_exports_proxy_counters(client_for):
+    with client_for() as c:
+        c.post("/api/deploy", json={"version": "m1"})
+        port = c.get("/api/status").json()["status"]["backends"][0]
+        api.stats.record(port, False, 0.004)
+        api.stats.record(port, True, 0.3)
+        r = c.get("/metrics")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    t = r.text
+    lab = f'version="m1",role="stable",port="{port}"'
+    assert f"deploy_proxy_requests_total{{{lab}}} " in t
+    assert "# TYPE deploy_proxy_request_duration_seconds histogram" in t
+    assert f'deploy_proxy_request_duration_seconds_bucket{{{lab},le="0.005"}} ' in t
+    assert f'deploy_proxy_request_duration_seconds_bucket{{{lab},le="+Inf"}} ' in t
+    assert 'deploy_live_version_info{version="m1"} 1' in t
+    assert "deploy_canary_percent 0" in t
+    # Buckets are cumulative and end at _count.
+    rows = [ln for ln in t.splitlines() if ln.startswith("deploy_proxy_request_duration_seconds_bucket{"
+                                                          + lab)]
+    values = [int(ln.rsplit(" ", 1)[1]) for ln in rows]
+    assert values == sorted(values) and len(values) == len(api.LATENCY_BUCKETS) + 1
+    count = next(ln for ln in t.splitlines()
+                 if ln.startswith("deploy_proxy_request_duration_seconds_count{" + lab))
+    assert int(count.rsplit(" ", 1)[1]) == values[-1] >= 2
+
+
+def test_metrics_label_values_are_escaped():
+    assert api._label('a"b\\c\nd') == 'a\\"b\\\\c\\nd'
+
+
+def test_canary_latency_settings_from_env(client_for):
+    with client_for(canary_max_p95_increase="off", canary_max_p95_ms="750"):
+        plan = api.default_canary()
+    assert plan.max_p95_increase is None and plan.max_p95_ms == 750
+    with client_for(canary_max_p95_increase="fast"):
+        with pytest.raises(api.SpecError, match="CANARY_"):
+            api.default_canary()
+
+
+def test_slow_demo_flag_sets_the_sample_env(client_for):
+    with client_for():
+        spec, _ = api._current_spec(slow=True)
+    assert spec.env["SLOW_WORK_MS"] == str(api.SLOW_DEMO_MS)
