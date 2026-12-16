@@ -1,0 +1,94 @@
+name: "cicd-self-healing deploy"
+description: "Upload your app folder to a cicd-self-healing deployer and roll it out with readiness, smoke test, canary and automatic rollback. Fails the job if it rolled back."
+author: "Shreyash Patange"
+branding:
+  icon: upload-cloud
+  color: green
+
+# Usage (see examples/github-actions/deploy.yml for a full workflow):
+#
+#   - uses: actions/checkout@v4
+#   - uses: Shreyash021104/cicd-self-healing@main   # pin a tag or commit sha in real use
+#     with:
+#       url: https://deploy.example.com
+#       token: ${{ secrets.DEPLOY_API_TOKEN }}
+#       path: .                                     # the folder deploy.yaml's cwd points at
+#
+# Needs only a Python 3 interpreter on the runner (GitHub-hosted runners have one);
+# nothing is installed. The token is sent only over https unless allow-insecure-http.
+
+inputs:
+  url:
+    description: "Control plane URL of your deployer, for example https://deploy.example.com"
+    required: true
+  token:
+    description: "DEPLOY_API_TOKEN of the deployer. Store it as a repository secret."
+    required: false
+    default: ""
+  path:
+    description: "Folder to upload. It replaces the contents of deploy.yaml's cwd on the server."
+    required: false
+    default: "."
+  version:
+    description: "Release label shown in the dashboard and used by rollback. Default: the commit sha."
+    required: false
+    default: ${{ github.sha }}
+  strategy:
+    description: "auto (canary if deploy.yaml has a canary section), rolling, or canary"
+    required: false
+    default: "auto"
+  exclude:
+    description: "Extra comma-separated names or globs to leave out (always skipped: .git, .venv, __pycache__, ...)"
+    required: false
+    default: ""
+  timeout:
+    description: "Seconds to wait for the rollout, canary included"
+    required: false
+    default: "600"
+  allow-insecure-http:
+    description: "Allow sending the token over plain http to a non-local address (only on a private network such as Tailscale)"
+    required: false
+    default: "false"
+
+outputs:
+  status:
+    description: "deployed or rolled_back"
+    value: ${{ steps.deploy.outputs.status }}
+  version:
+    description: "The release label that was deployed"
+    value: ${{ steps.deploy.outputs.version }}
+  deploy-id:
+    description: "Deployment id, usable with `python -m app rollback --id`"
+    value: ${{ steps.deploy.outputs.deploy-id }}
+  traffic-ok:
+    description: "Requests through the traffic proxy that succeeded during the deploy"
+    value: ${{ steps.deploy.outputs.traffic-ok }}
+  traffic-failed:
+    description: "Requests through the traffic proxy that failed during the deploy"
+    value: ${{ steps.deploy.outputs.traffic-failed }}
+
+runs:
+  using: composite
+  steps:
+    - id: deploy
+      shell: bash
+      # Inputs travel as environment variables, never pasted into the script, so a
+      # crafted version or path cannot inject shell commands.
+      env:
+        DEPLOY_URL: ${{ inputs.url }}
+        DEPLOY_API_TOKEN: ${{ inputs.token }}
+        INPUT_PATH: ${{ inputs.path }}
+        DEPLOY_VERSION: ${{ inputs.version }}
+        DEPLOY_STRATEGY: ${{ inputs.strategy }}
+        DEPLOY_EXCLUDE: ${{ inputs.exclude }}
+        DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+        DEPLOY_ALLOW_INSECURE_HTTP: ${{ inputs.allow-insecure-http }}
+      run: |
+        set -euo pipefail
+        DEPLOY_PATH="$(cd "$INPUT_PATH" && pwd)"
+        export DEPLOY_PATH
+        PY="$(command -v python3 || command -v python)"
+        # Run from the action's own folder, so a folder named "app" in YOUR repo cannot
+        # shadow the client's package.
+        cd "$GITHUB_ACTION_PATH"
+        "$PY" -m app.remote

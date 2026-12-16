@@ -3,19 +3,22 @@ the built-in sample), watch rolling updates, smoke tests, automatic rollback and
 self-healing in real time. The traffic proxy runs next to it (see app/__main__.py)."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import re
 import sys
+import tempfile
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import releases
 from .config import cfg
@@ -289,37 +292,114 @@ def index():
     return PAGE
 
 
-@app.post("/api/deploy", dependencies=[Depends(require_token)])
-def deploy(body: DeployBody):
-    if body.version is not None and not VERSION_RE.match(body.version):
+def _check_version(version: str | None):
+    if version is not None and not VERSION_RE.match(version):
         raise HTTPException(status_code=422,
                             detail="version may contain letters, digits, '.', '_' and '-' only")
+
+
+def _start(version: str | None, strategy: str | None, make_release, *, flaky: bool = False,
+           broken: bool = False) -> dict:
+    """Shared by folder and bundle deploys: pick the plan, make the release, roll out.
+    ``make_release(spec, version)`` returns the release record (or raises ReleaseError)."""
     if _ctl.canary_running():
         raise HTTPException(status_code=409, detail="a canary release is in progress; promote "
                                                     "or abort it first")
     with _release_lock:
         try:
-            spec, spec_canary = _current_spec(flaky=body.flaky)
-            if body.strategy == "rolling":
+            spec, spec_canary = _current_spec(flaky=flaky)
+            if strategy == "rolling":
                 plan = None
-            elif body.strategy == "canary":
+            elif strategy == "canary":
                 plan = spec_canary or default_canary()
             else:
                 plan = spec_canary
         except SpecError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
         _version_counter["n"] += 1
-        version = body.version or f"v{_version_counter['n']}"
-        # Copy the app folder now: this release keeps running this exact code, even if
-        # the folder changes later (git pull of a bad build, a half-finished edit).
+        version = version or f"v{_version_counter['n']}"
         try:
-            release = (releases.snapshot(spec, version, cfg.releases_dir)
-                       if spec.release.snapshot else releases.unpinned(spec))
+            release = make_release(spec, version)
         except ReleaseError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
-        # A "broken" build is READY (health ok) but its critical path 500s: exactly the
-        # case that passes CI and readiness yet must be caught post-deploy and rolled back.
-        return jsonable_encoder(_run_deploy(version, spec, release, plan, broken=body.broken))
+        return jsonable_encoder(_run_deploy(version, spec, release, plan, broken=broken))
+
+
+@app.post("/api/deploy", dependencies=[Depends(require_token)])
+def deploy(body: DeployBody):
+    _check_version(body.version)
+
+    def make_release(spec: Spec, version: str) -> dict:
+        # Copy the app folder now: this release keeps running this exact code, even if
+        # the folder changes later (git pull of a bad build, a half-finished edit).
+        return (releases.snapshot(spec, version, cfg.releases_dir)
+                if spec.release.snapshot else releases.unpinned(spec))
+
+    # A "broken" build is READY (health ok) but its critical path 500s: exactly the
+    # case that passes CI and readiness yet must be caught post-deploy and rolled back.
+    return _start(body.version, body.strategy, make_release, flaky=body.flaky,
+                  broken=body.broken)
+
+
+@app.post("/api/deploy/bundle", dependencies=[Depends(require_token)])
+async def deploy_bundle(request: Request, version: str | None = None,
+                        strategy: Literal["rolling", "canary"] | None = None):
+    """Deploy code uploaded as a .tar.gz of the app folder (``python -m app deploy
+    --bundle DIR`` or the GitHub Action packs it). The command, env and probes come from
+    the deploy.yaml on this server; only the code comes from the upload."""
+    _check_version(version)
+    if not cfg.api_token:
+        # An upload is code that will run on this machine, so it is never open, not even
+        # on localhost: other local users or a browser page could reach the port.
+        raise HTTPException(status_code=403, detail=(
+            "uploads run code on this server, so they need DEPLOY_API_TOKEN to be set on "
+            "the deployer (and the same token in the client)"))
+    if not cfg.deploy_spec:
+        raise HTTPException(status_code=400, detail=(
+            "uploads need your own app: start the control plane with --spec deploy.yaml "
+            "(DEPLOY_SPEC); the built-in sample ships with the deployer"))
+    try:
+        spec = _current_spec()[0]
+    except SpecError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    if not spec.release.snapshot:
+        raise HTTPException(status_code=400, detail=(
+            "uploads are unpacked into a release folder, so they need release.snapshot: true "
+            "in deploy.yaml"))
+    limit = int(spec.release.max_mb * 1024 * 1024)
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise HTTPException(status_code=413, detail=f"bundle is over release.max_mb="
+                                                    f"{spec.release.max_mb:g} MB")
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as upload:
+        size = 0
+        digest = hashlib.sha256()
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(status_code=413, detail=f"bundle is over release.max_mb="
+                                                            f"{spec.release.max_mb:g} MB")
+            digest.update(chunk)
+            upload.write(chunk)
+        if not size:
+            raise HTTPException(status_code=400, detail="empty upload: send the .tar.gz as the "
+                                                        "request body")
+
+        def make_release(spec: Spec, version: str) -> dict:
+            upload.seek(0)
+            return releases.from_bundle(spec, version, cfg.releases_dir, upload,
+                                        digest.hexdigest())
+
+        return await run_in_threadpool(_start, version, strategy, make_release)
+
+
+@app.get("/api/deploys/{deploy_id}")
+def deploy_detail(deploy_id: int):
+    """One deploy and its events, oldest first (what the GitHub Action's summary shows)."""
+    row = _store.get_deploy(deploy_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"no deploy #{deploy_id}")
+    row = {k: v for k, v in row.items() if k != "spec_json"}
+    return jsonable_encoder({"deploy": row, "events": _store.events_for(deploy_id)})
 
 
 class RollbackBody(BaseModel):

@@ -3,6 +3,7 @@
     python -m app api [--spec deploy.yaml]   # control plane + dashboard + traffic proxy
     python -m app deploy [--version V]       # ask a running control plane to roll out
     python -m app deploy --canary            # ...as a canary: a slice of users first
+    python -m app deploy --bundle DIR --url U # upload DIR's code to a remote deployer
     python -m app canary promote|abort       # finish a running canary now
     python -m app releases                   # successful releases you can go back to
     python -m app rollback [--to V | --id N] # start an earlier release again, exactly
@@ -48,6 +49,15 @@ def _deploy(args) -> int:
 
     from .config import cfg
     url = args.url or f"http://{cfg.api_host}:{cfg.api_port}"
+    if args.bundle:
+        # Upload the folder's code instead of asking the server to copy its own folder:
+        # how CI on another machine deploys (see action.yml).
+        from . import remote
+        from .bundle import DEFAULT_EXCLUDE
+        strategy = "" if args.canary is None else ("canary" if args.canary else "rolling")
+        return remote.run(url, args.bundle, token=cfg.api_token, version=args.version or "",
+                          strategy=strategy, exclude=DEFAULT_EXCLUDE + (args.exclude or []),
+                          timeout=args.timeout, allow_insecure_http=args.allow_insecure_http)
     headers = {"Authorization": f"Bearer {cfg.api_token}"} if cfg.api_token else {}
     body = {"version": args.version} if args.version else {}
     if args.canary is not None:
@@ -168,6 +178,13 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
     d.add_argument("--timeout", type=float, default=600,
                    help="seconds to wait for the result, canary included (default 600)")
+    d.add_argument("--bundle", metavar="DIR",
+                   help="upload DIR's code (packed as .tar.gz) instead of using the folder on "
+                        "the server; needs the server to run your deploy.yaml")
+    d.add_argument("--exclude", action="append", metavar="GLOB",
+                   help="with --bundle: also leave out these names (repeatable)")
+    d.add_argument("--allow-insecure-http", action="store_true",
+                   help="with --bundle: allow sending the token over plain http")
     g = d.add_mutually_exclusive_group()
     g.add_argument("--canary", dest="canary", action="store_true", default=None,
                    help="release to a slice of users first (deploy.yaml `canary:` or CANARY_*)")

@@ -3,6 +3,8 @@ name: CI
 # The full CI/CD build pipeline for this project:
 #   build-test — lint (enforced), compile-check, and the rollout/rollback/self-heal tests
 #   docker     — build the deployable container image (multi-stage) and push it to GHCR
+#   action     — run this repo's GitHub Action (action.yml) against a real deployer:
+#                a good upload must deploy, a broken one must roll back and fail the step
 # The "CD + self-healing" half is the deployment controller in app/ (see README).
 
 on:
@@ -68,6 +70,75 @@ jobs:
         env:
           DATABASE_URL: sqlite:///${{ runner.temp }}/deploy-test.db
         run: python -m pytest -q
+
+  action:
+    # End-to-end check of the GitHub Action exactly as a user's workflow runs it.
+    needs: build-test
+    runs-on: ubuntu-latest
+    env:
+      # Loopback only and thrown away with the runner; not a secret.
+      DEPLOY_API_TOKEN: e2e-token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Start a deployer running examples/hello/deploy.yaml
+        env:
+          DATABASE_URL: sqlite:///${{ runner.temp }}/e2e.db
+          RELEASES_DIR: ${{ runner.temp }}/releases
+        run: |
+          nohup python -m app api --spec examples/hello/deploy.yaml > "$RUNNER_TEMP/deployer.log" 2>&1 &
+          for _ in $(seq 1 60); do curl -fs http://127.0.0.1:8097/api/status >/dev/null && exit 0; sleep 0.5; done
+          cat "$RUNNER_TEMP/deployer.log"; exit 1
+
+      - name: Prepare a good and a broken copy of the app
+        run: |
+          cp -r examples/hello "$RUNNER_TEMP/good"
+          cp -r examples/hello "$RUNNER_TEMP/bad"
+          sed -i 's/^GREETING = .*/GREETING = "boom"/' "$RUNNER_TEMP/bad/app.py"
+          grep -q 'GREETING = "boom"' "$RUNNER_TEMP/bad/app.py"
+
+      - name: Deploy the good copy with the action
+        id: good
+        uses: ./
+        with:
+          url: http://127.0.0.1:8097
+          token: ${{ env.DEPLOY_API_TOKEN }}
+          path: ${{ runner.temp }}/good
+          version: e2e-good
+
+      - name: Deploy the broken copy (must roll back and fail the step)
+        id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          url: http://127.0.0.1:8097
+          token: ${{ env.DEPLOY_API_TOKEN }}
+          path: ${{ runner.temp }}/bad
+          version: e2e-bad
+
+      - name: Check outputs, and that users never saw the broken build
+        env:
+          GOOD: ${{ steps.good.outputs.status }}
+          GOOD_FAILED: ${{ steps.good.outputs.traffic-failed }}
+          BAD: ${{ steps.bad.outputs.status }}
+          BAD_OUTCOME: ${{ steps.bad.outcome }}
+        run: |
+          echo "good=$GOOD (failed requests: $GOOD_FAILED) bad=$BAD outcome=$BAD_OUTCOME"
+          test "$GOOD" = deployed
+          test "$BAD" = rolled_back
+          test "$BAD_OUTCOME" = failure
+          body=$(curl -fsS http://127.0.0.1:8098/)
+          echo "$body"
+          case "$body" in *"hello from e2e-good"*) ;; *) exit 1;; esac
+
+      - name: Deployer log
+        if: always()
+        run: cat "$RUNNER_TEMP/deployer.log"
 
   docker:
     # Build the container image only after code + tests pass.

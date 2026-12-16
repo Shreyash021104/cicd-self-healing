@@ -29,6 +29,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from .bundle import DEFAULT_EXCLUDE
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -77,10 +79,6 @@ class Canary(BaseModel):
         return (f"steps {'/'.join(f'{s}%' for s in self.steps)}, {self.step_seconds:g}s each, "
                 f"max error rate +{self.max_error_rate:.0%} over stable, "
                 f"min {self.min_requests} requests")
-
-
-DEFAULT_EXCLUDE = [".git", ".data", "__pycache__", "*.pyc", ".venv", "venv", ".pytest_cache",
-                   ".mypy_cache", ".ruff_cache", ".DS_Store"]
 
 
 class Release(BaseModel):
