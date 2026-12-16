@@ -23,8 +23,11 @@ Canary releases: with a ``Canary`` plan, a new version that passed readiness and
 the smoke test does not take all traffic at once. The controller publishes it as
 a canary set with a percentage (for example 10%, then 50%) that the proxy routes
 by a sticky per-user bucket, watches each step, and compares the canary's error
-rate with the stable version's using the proxy's per-replica counters. Too many
-errors, a canary replica dying, or an operator abort sends the canary's share
+rate and p95 latency with the stable version's using the proxy's per-replica
+counters and latency histograms. Too many errors, a p95 over the latency limit
+(for example a build that made a database query 10x slower: it passes every
+health check and smoke test, it is just slow), a canary replica dying, or an
+operator abort sends the canary's share
 back to 0% and discards it; the stable replicas were never touched. The deploy
 lock is held for the whole release, but the pod lock is not held while watching,
 so self-healing keeps repairing the stable replicas during a long canary.
@@ -41,7 +44,7 @@ import threading
 import time
 
 from .pod import Pod, port_is_free
-from .proxy import TrafficStats
+from .proxy import TrafficStats, quantile
 from .spec import Canary
 
 
@@ -189,6 +192,7 @@ class Controller:
                 if not ok:
                     for p in new_pods:
                         p.stop()
+                    self._forget(new_pods)
                     self.store.event(dep_id, f"canary FAILED: {reason} — rolling back")
                     return {**self._rolled_back(dep_id, f"canary failed: {reason}"), **extra}
                 note = f"healthy (canary: {reason})"
@@ -212,23 +216,30 @@ class Controller:
                         p.stop()
                     except Exception:  # noqa: BLE001
                         pass
+                self._forget(old_pods)
                 self.store.event(dep_id, f"{version} healthy — deploy succeeded")
                 return {**self.store.finish_deploy(dep_id, "deployed", note), **extra}
 
     # ── Canary: a slice of real traffic, judged on error rate ───────────────
-    def _judge(self, plan: Canary, base: dict, canary_ports, final: bool):
-        """Returns (failure reason or None, counts)."""
+    def _judge(self, plan: Canary, base, canary_ports, final: bool):
+        """Returns (failure reason or None, counts). ``base`` is the pair of
+        (counts snapshot, latency snapshot) taken when the canary started."""
         if self.stats is None:
-            return None, {"canary": [0, 0], "stable": [0, 0], "limit": None}
+            return None, {"canary": [0, 0], "stable": [0, 0], "limit": None, "latency": None}
+        base_counts, base_lat = base
         now = self.stats.snapshot()
-        c_req, c_err = TrafficStats.delta(now, base, canary_ports)
-        s_req, s_err = TrafficStats.delta(now, base, [p.port for p in self.pods])
+        now_lat = self.stats.latency_snapshot()
+        stable_ports = [p.port for p in self.pods]
+        c_req, c_err = TrafficStats.delta(now, base_counts, canary_ports)
+        s_req, s_err = TrafficStats.delta(now, base_counts, stable_ports)
         c_rate = c_err / c_req if c_req else 0.0
         s_rate = s_err / s_req if s_req else 0.0
         # The canary may be worse than stable by at most max_error_rate. Comparing with
         # stable means an outage of a shared dependency does not blame the new code.
         limit = min(1.0, s_rate + plan.max_error_rate)
-        counts = {"canary": [c_req, c_err], "stable": [s_req, s_err], "limit": limit}
+        latency = self._latency(plan, now_lat, base_lat, canary_ports, stable_ports)
+        counts = {"canary": [c_req, c_err], "stable": [s_req, s_err], "limit": limit,
+                  "latency": latency}
         if c_req >= plan.min_requests and c_rate > limit:
             return (f"error rate {c_rate:.0%} ({c_err} of {c_req} requests) is above the "
                     f"limit {limit:.0%} (stable {s_rate:.0%} + {plan.max_error_rate:.0%})"), counts
@@ -236,20 +247,47 @@ class Controller:
             return (f"{c_err} of {c_req} canary requests failed, and {c_req} is under "
                     f"min_requests={plan.min_requests}, too little traffic to call it "
                     f"healthy"), counts
+        c_p95, lim = latency["canary_p95_ms"], latency["limit_ms"]
+        if lim is not None and c_p95 is not None and c_p95 > lim:
+            s_p95 = latency["stable_p95_ms"]
+            base_txt = (f"stable p95 {s_p95:.0f} ms" if s_p95 is not None
+                        else "the max_p95_ms ceiling")
+            return (f"p95 latency {c_p95:.0f} ms over {latency['canary_answered']} requests is "
+                    f"above the limit {lim:.0f} ms ({base_txt}; rule: {plan.describe_latency()})"), counts
         return None, counts
+
+    @staticmethod
+    def _latency(plan: Canary, now: dict, base: dict, canary_ports, stable_ports) -> dict:
+        """p95 of both groups since the canary started, and the limit for the canary.
+        A group's p95 only counts once it has min_requests timed answers; with fewer, one
+        slow request would decide the whole release."""
+        c_hist = TrafficStats.latency_delta(now, base, canary_ports)
+        s_hist = TrafficStats.latency_delta(now, base, stable_ports)
+        c_n, s_n = sum(c_hist), sum(s_hist)
+
+        def p95(hist, n):
+            v = quantile(hist, 0.95) if n >= plan.min_requests else None
+            return None if v is None else round(v * 1000, 1)
+        c_p95, s_p95 = p95(c_hist, c_n), p95(s_hist, s_n)
+        lim = plan.latency_limit_ms(s_p95)
+        return {"canary_p95_ms": c_p95, "stable_p95_ms": s_p95,
+                "limit_ms": None if lim is None else round(lim, 1),
+                "canary_answered": c_n, "stable_answered": s_n}
 
     def _run_canary(self, dep_id: int, version: str, pods: list[Pod], plan: Canary):
         """Returns (passed, reason, summary dict)."""
         pairs = tuple((p.version, p.port) for p in pods)
         ports = [p.port for p in pods]
-        base = self.stats.snapshot() if self.stats else {}
+        base = (self.stats.snapshot(), self.stats.latency_snapshot()) if self.stats else ({}, {})
         n = len(plan.steps)
         self._canary_cmd = None
         st = {"version": version, "deploy_id": dep_id, "phase": "running", "percent": 0,
               "step": 0, "steps": list(plan.steps), "step_seconds": plan.step_seconds,
               "step_ends_at": None, "max_error_rate": plan.max_error_rate,
               "min_requests": plan.min_requests, "canary": [0, 0], "stable": [0, 0],
-              "limit": None, "result": None}
+              "limit": None, "latency": None, "max_p95_increase": plan.max_p95_increase,
+              "latency_slack_ms": plan.latency_slack_ms, "max_p95_ms": plan.max_p95_ms,
+              "result": None}
         self.canary_state = st
         self.store.event(dep_id, f"canary {version}: {plan.describe()}")
         if self.stats is None:
@@ -264,6 +302,14 @@ class Controller:
             s_req, s_err = st["stable"]
             self.store.event(dep_id, f"canary traffic: {c_req} requests to {version}, "
                                      f"{c_err} failed; stable {s_req} requests, {s_err} failed")
+            lat = st.get("latency") or {}
+            if lat.get("canary_p95_ms") is not None or lat.get("stable_p95_ms") is not None:
+                def ms(v):
+                    return "n/a (too few requests)" if v is None else f"{v:.0f} ms"
+                self.store.event(dep_id, f"canary latency: p95 {ms(lat.get('canary_p95_ms'))} "
+                                         f"vs stable {ms(lat.get('stable_p95_ms'))}"
+                                         + (f", limit {lat['limit_ms']:.0f} ms"
+                                            if lat.get("limit_ms") is not None else ""))
             return ok, reason, dict(st)
 
         counts: dict = {}
@@ -295,6 +341,10 @@ class Controller:
             return finish("failed", False, why, counts)
         c_req, c_err = counts["canary"]
         return finish("passed", True, f"{c_err} of {c_req} requests failed", counts)
+
+    def _forget(self, pods) -> None:
+        if self.stats is not None:
+            self.stats.forget([p.port for p in pods])
 
     def _rolled_back(self, dep_id: int, reason: str) -> dict:
         # New pods already stopped; the OLD pods were never touched, so we're
@@ -375,6 +425,7 @@ class Controller:
                     pod.stop()
                 except Exception:  # noqa: BLE001
                     pass
+                self._forget([pod])
                 new = self.factory(pod.version, self._alloc_port(), *self.current_flags)
                 self._wait_ready(new)
                 self.pods[i] = new

@@ -246,5 +246,14 @@ def flaky_pod_factory(every: int = 3):
     return factory
 
 
+def slow_pod_factory(ms: float = 300):
+    """Sample service whose /work answers ``ms`` late, with no errors (what a latency
+    gate catches)."""
+    def factory(version, port, broken_health=False, broken_work=False) -> Pod:
+        env = {**_broken_env(broken_health, broken_work), "SLOW_WORK_MS": str(ms)}
+        return SpecPod(default_spec(), version, port, env)
+    return factory
+
+
 def fake_pod_factory(version, port, broken_health=False, broken_work=False) -> Pod:
     return FakePod(version, ready=not broken_health, work=not broken_work, port=port)

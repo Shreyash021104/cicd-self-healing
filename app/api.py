@@ -16,7 +16,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -25,7 +25,7 @@ from .config import cfg
 from .controller import Controller
 from .db import open_store
 from .pod import adopt, real_pod_factory, spec_pod_factory
-from .proxy import TrafficStats
+from .proxy import LATENCY_BUCKETS, TrafficStats
 from .releases import ReleaseError
 from .spec import Canary, Spec, SpecError, default_spec, load_spec
 
@@ -107,12 +107,18 @@ def _spec_factory():
     return spec_pod_factory(spec), spec.replicas, spec.name, spec.canary
 
 
-def _current_spec(flaky: bool = False) -> tuple[Spec, Canary | None]:
+SLOW_DEMO_MS = 300   # the "slow build" demo: /work answers 300 ms late, no errors
+
+
+def _current_spec(flaky: bool = False, slow: bool = False) -> tuple[Spec, Canary | None]:
     """The spec the next deploy uses, read fresh, plus its canary plan (or None)."""
     if not cfg.deploy_spec:
         spec = default_spec(cfg.replicas)
         if flaky:   # demo: the sample service fails 1 in 3 requests
             spec = spec.model_copy(update={"env": {**spec.env, "FLAKY_WORK": "3"}})
+        if slow:    # demo: the sample service answers correctly but slowly
+            spec = spec.model_copy(update={"env": {**spec.env,
+                                                   "SLOW_WORK_MS": str(SLOW_DEMO_MS)}})
         _app["name"] = spec.name
         return spec, None
     spec = load_spec(cfg.deploy_spec)
@@ -174,11 +180,17 @@ def _run_deploy(version: str, spec: Spec, release: dict, plan: Canary | None,
 
 def default_canary() -> Canary:
     """The canary plan from CANARY_* settings, for deploys whose spec has none."""
+    def opt(raw: str) -> float | None:
+        raw = raw.strip().lower()
+        return None if raw in ("", "none", "off", "null") else float(raw)
     try:
         steps = [int(x) for x in cfg.canary_steps.split(",") if x.strip()]
         return Canary(steps=steps, step_seconds=cfg.canary_step_seconds,
                       max_error_rate=cfg.canary_max_error_rate,
-                      min_requests=cfg.canary_min_requests)
+                      min_requests=cfg.canary_min_requests,
+                      max_p95_increase=opt(cfg.canary_max_p95_increase),
+                      latency_slack_ms=cfg.canary_latency_slack_ms,
+                      max_p95_ms=opt(cfg.canary_max_p95_ms))
     except (ValueError, ValidationError) as e:
         raise SpecError(f"invalid CANARY_* settings: {e}") from None
 
@@ -283,6 +295,9 @@ class DeployBody(BaseModel):
     broken: bool = False
     # Demo only (sample service): 1 in 3 requests fail. Passes the smoke test.
     flaky: bool = False
+    # Demo only (sample service): /work answers 300 ms late, never fails. Passes the
+    # smoke test; only the canary's latency gate catches it.
+    slow: bool = False
     # None -> canary if deploy.yaml has a `canary:` section, else rolling.
     strategy: Literal["rolling", "canary"] | None = None
 
@@ -299,7 +314,7 @@ def _check_version(version: str | None):
 
 
 def _start(version: str | None, strategy: str | None, make_release, *, flaky: bool = False,
-           broken: bool = False) -> dict:
+           slow: bool = False, broken: bool = False) -> dict:
     """Shared by folder and bundle deploys: pick the plan, make the release, roll out.
     ``make_release(spec, version)`` returns the release record (or raises ReleaseError)."""
     if _ctl.canary_running():
@@ -307,7 +322,7 @@ def _start(version: str | None, strategy: str | None, make_release, *, flaky: bo
                                                     "or abort it first")
     with _release_lock:
         try:
-            spec, spec_canary = _current_spec(flaky=flaky)
+            spec, spec_canary = _current_spec(flaky=flaky, slow=slow)
             if strategy == "rolling":
                 plan = None
             elif strategy == "canary":
@@ -338,7 +353,7 @@ def deploy(body: DeployBody):
     # A "broken" build is READY (health ok) but its critical path 500s: exactly the
     # case that passes CI and readiness yet must be caught post-deploy and rolled back.
     return _start(body.version, body.strategy, make_release, flaky=body.flaky,
-                  broken=body.broken)
+                  slow=body.slow, broken=body.broken)
 
 
 @app.post("/api/deploy/bundle", dependencies=[Depends(require_token)])
@@ -504,3 +519,63 @@ def status():
             "history": jsonable_encoder(_store.history(12)),
             "releases": jsonable_encoder(_release_rows(8)),
             "events": jsonable_encoder(_store.recent_events(30))}
+
+
+def _label(v) -> str:
+    # Prometheus text format: escape backslash, double quote and newline in label values.
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def metrics_text() -> str:
+    """Prometheus text exposition of what the traffic proxy saw, per replica that is
+    serving now (role stable or canary), plus deploy state. Counters belong to a
+    replica's port, so they start at 0 for a new release, which rate() handles."""
+    counts = stats.snapshot()
+    lat = stats.latency_snapshot()
+    stable, canary, percent = routes()
+    st = _ctl.status() if _ctl else {"healthy": 0, "desired": 0, "version": None}
+    out = [
+        "# HELP deploy_proxy_requests_total Answers sent by the traffic proxy, per replica.",
+        "# TYPE deploy_proxy_requests_total counter",
+    ]
+    series = [("stable", v, p) for v, p in stable] + [("canary", v, p) for v, p in canary]
+    labels = {p: f'version="{_label(v)}",role="{role}",port="{p}"' for role, v, p in series}
+    for _, _, p in series:
+        out.append(f"deploy_proxy_requests_total{{{labels[p]}}} {counts.get(p, (0, 0))[0]}")
+    out += ["# HELP deploy_proxy_errors_total 5xx answers and unreachable replicas, per replica.",
+            "# TYPE deploy_proxy_errors_total counter"]
+    for _, _, p in series:
+        out.append(f"deploy_proxy_errors_total{{{labels[p]}}} {counts.get(p, (0, 0))[1]}")
+    out += ["# HELP deploy_proxy_request_duration_seconds Time from forwarding a request to "
+            "receiving the whole answer, per replica.",
+            "# TYPE deploy_proxy_request_duration_seconds histogram"]
+    empty = ((0,) * (len(LATENCY_BUCKETS) + 1), 0.0)
+    for _, _, p in series:
+        hist, total = lat.get(p, empty)
+        cum = 0
+        for bound, n in zip(LATENCY_BUCKETS, hist):
+            cum += n
+            out.append(f'deploy_proxy_request_duration_seconds_bucket{{{labels[p]},le="{bound}"}} '
+                       f"{cum}")
+        cum += hist[-1]
+        out.append(f'deploy_proxy_request_duration_seconds_bucket{{{labels[p]},le="+Inf"}} {cum}')
+        out.append(f"deploy_proxy_request_duration_seconds_sum{{{labels[p]}}} {total:.6f}")
+        out.append(f"deploy_proxy_request_duration_seconds_count{{{labels[p]}}} {cum}")
+    out += ["# HELP deploy_replicas_healthy Replicas of the live version answering health checks.",
+            "# TYPE deploy_replicas_healthy gauge", f"deploy_replicas_healthy {st['healthy']}",
+            "# HELP deploy_replicas_desired Replicas the live version should have.",
+            "# TYPE deploy_replicas_desired gauge", f"deploy_replicas_desired {st['desired']}",
+            "# HELP deploy_canary_percent Percent of users routed to a running canary.",
+            "# TYPE deploy_canary_percent gauge", f"deploy_canary_percent {percent if canary else 0}",
+            "# HELP deploy_live_version_info The version serving users (value is always 1).",
+            "# TYPE deploy_live_version_info gauge"]
+    if st.get("version"):
+        out.append(f'deploy_live_version_info{{version="{_label(st["version"])}"}} 1')
+    return "\n".join(out) + "\n"
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics():
+    """Prometheus scrape endpoint. Served by the control API, not the traffic proxy, so
+    your app's own /metrics path keeps working behind the proxy."""
+    return PlainTextResponse(metrics_text(), media_type="text/plain; version=0.0.4")

@@ -50,6 +50,11 @@ class Config:
     canary_step_seconds: float = float(os.getenv("CANARY_STEP_SECONDS", "10"))
     canary_max_error_rate: float = float(os.getenv("CANARY_MAX_ERROR_RATE", "0.05"))
     canary_min_requests: int = int(os.getenv("CANARY_MIN_REQUESTS", "5"))
+    # Latency gate: canary p95 at most this much slower than stable ("" turns it off),
+    # differences under the slack never fail, and an optional hard ceiling in ms.
+    canary_max_p95_increase: str = os.getenv("CANARY_MAX_P95_INCREASE", "0.5")
+    canary_latency_slack_ms: float = float(os.getenv("CANARY_LATENCY_SLACK_MS", "25"))
+    canary_max_p95_ms: str = os.getenv("CANARY_MAX_P95_MS", "")
 
     # Immutable releases: each deploy copies your app folder here and runs from the copy,
     # so self-healing, restore and rollback start exactly the code that was deployed.

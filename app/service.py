@@ -12,9 +12,12 @@ bad:
   FLAKY_WORK=N    — every Nth /work request 500s, the first one succeeds. Passes
                     readiness AND the smoke test, fails real users under load:
                     the case only a canary with an error-rate gate catches.
+  SLOW_WORK_MS=N  — /work answers correctly but N ms late. Passes readiness and the
+                    smoke test with 0 errors: the case only a latency gate catches.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 
 from fastapi import FastAPI, Response
@@ -23,6 +26,7 @@ VERSION = os.getenv("VERSION", "v1")
 BROKEN_HEALTH = os.getenv("BROKEN_HEALTH") == "1"
 BROKEN_WORK = os.getenv("BROKEN_WORK") == "1"
 FLAKY_EVERY = int(os.getenv("FLAKY_WORK") or 0)
+SLOW_MS = float(os.getenv("SLOW_WORK_MS") or 0)
 _calls = {"n": 0}
 
 app = FastAPI()
@@ -40,6 +44,8 @@ async def work():
     if BROKEN_WORK:
         return Response('{"error":"critical path broken"}', status_code=500,
                         media_type="application/json")
+    if SLOW_MS > 0:
+        await asyncio.sleep(SLOW_MS / 1000)
     _calls["n"] += 1
     if FLAKY_EVERY > 0 and _calls["n"] % FLAKY_EVERY == 0:
         return Response('{"error":"intermittent failure"}', status_code=500,

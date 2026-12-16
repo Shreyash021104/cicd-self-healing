@@ -119,6 +119,14 @@ def summary_markdown(result: dict, detail: dict | None, dashboard: str = "") -> 
     canary = result.get("canary")
     if canary:
         rows.append(("Canary", f"{canary.get('phase', '?')}: {canary.get('result', '')}"))
+        lat = canary.get("latency") or {}
+        if lat.get("canary_p95_ms") is not None or lat.get("stable_p95_ms") is not None:
+            def ms(v):
+                return "n/a" if v is None else f"{v:.0f} ms"
+            rows.append(("Canary p95 latency",
+                         f"{ms(lat.get('canary_p95_ms'))} vs stable {ms(lat.get('stable_p95_ms'))}"
+                         + (f", limit {ms(lat.get('limit_ms'))}"
+                            if lat.get("limit_ms") is not None else "")))
     b = result.get("bundle")
     if b:
         rows.append(("Uploaded bundle", f"{max(1, round(b['bytes'] / 1024))} KB gzipped, "
