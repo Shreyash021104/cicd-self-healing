@@ -18,10 +18,13 @@ smoke:
 #   keep: 5
 #   exclude: [.git, __pycache__, "*.log"]
 #   max_mb: 500
-# Optional: release to a slice of users first and roll back on errors.
+# Optional: release to a slice of users first and roll back on errors or slowness.
 # Uncomment, then `python -m app deploy` runs a canary (use --no-canary to skip it).
 # canary:
 #   steps: [10, 50]
 #   step_seconds: 30
 #   max_error_rate: 0.05
 #   min_requests: 20
+#   max_p95_increase: 0.5   # canary p95 at most 50% over stable (null turns it off)
+#   latency_slack_ms: 25    # gaps under 25 ms never fail it
+#   max_p95_ms: 800         # optional hard ceiling

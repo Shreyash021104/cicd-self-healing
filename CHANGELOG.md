@@ -7,6 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Canary latency gate**: the traffic proxy now times every answer into a per-replica
+  histogram, and a canary fails if its p95 is more than `max_p95_increase` (default 0.5,
+  so 50%) slower than stable's, ignoring gaps under `latency_slack_ms` (25), or above an
+  optional `max_p95_ms` ceiling. Judged only after `min_requests` timed answers per group.
+  New `canary:` fields in `deploy.yaml`; `CANARY_MAX_P95_INCREASE`, `CANARY_LATENCY_SLACK_MS`
+  and `CANARY_MAX_P95_MS` for `deploy --canary`. The dashboard shows p95 for both groups and
+  the limit, the event log and the GitHub job summary show the p95 comparison, and the
+  dashboard has a "Deploy slow build" demo (300 ms slower, no errors).
+- **Prometheus `/metrics`** on the control API: per-replica requests, errors and a latency
+  histogram labelled by version and role (stable or canary), plus replica, canary and live
+  version gauges.
 - **Deploy from GitHub Actions**: `action.yml` (use it as
   `Shreyash021104/cicd-self-healing@<sha>`) packs the app folder, uploads it to the
   deployer over HTTPS with `DEPLOY_API_TOKEN`, waits for the rollout and fails the job if
@@ -42,6 +53,8 @@ All notable changes to this project are documented here. The format follows
   comma-joined line, which broke cookies. They are now forwarded separately.
 
 ### Changed
+- Canary releases that already have a `canary:` section are now also judged on latency
+  (on by default). Set `max_p95_increase: null` to keep the old errors-only behaviour.
 - `python -m app deploy` waits up to 600 s by default (was 120 s), to cover canaries.
 - Only one deploy runs at a time; a deploy request during a canary gets HTTP 409.
 - **Restart-safe deployer**: the live replica set is recorded on every switch. On start

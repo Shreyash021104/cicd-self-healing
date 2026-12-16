@@ -85,12 +85,13 @@ The dashboard shows the same thing live: a probe sends a request through the pro
 
 <p align="center"><img src="docs/dashboard.png" alt="Dashboard after a good upgrade, a rolled-back broken build and a self-healed crash, with 66 ok and 0 failed requests through the proxy" width="85%" /></p>
 
-## Canary releases: a slice of users first, judged on real errors
+## Canary releases: a slice of users first, judged on real errors and real latency
 
 Readiness and the smoke test catch builds that are broken. They do not catch builds that
 are *sometimes* broken: a race, a slow query, one bad code path. Those pass every probe
 and fail real users. A canary release gives the new version a small, growing slice of
-real traffic first and compares its error rate with the version already serving:
+real traffic first and compares its error rate **and its p95 latency** with the version
+already serving:
 
 ```yaml
 # deploy.yaml
@@ -99,6 +100,9 @@ canary:
   step_seconds: 30       # how long each step is watched
   max_error_rate: 0.05   # canary may fail at most 5 points more often than stable
   min_requests: 20       # judge only after this many canary requests
+  max_p95_increase: 0.5  # canary p95 may be at most 50% slower than stable (null: off)
+  latency_slack_ms: 25   # ...but gaps under 25 ms never fail it (noise on fast apps)
+  max_p95_ms: 800        # optional hard ceiling on the canary's p95, like an SLO
 ```
 
 ```bash
@@ -119,13 +123,20 @@ How it decides:
    if its error rate goes above the stable version's rate plus `max_error_rate`. Comparing
    with stable means a shared outage (a database down for everyone) is not blamed on the
    new code.
-4. Failure, a canary replica that dies, or `canary abort` puts the split back to 0% and
+4. The proxy also times every answer (request sent to whole body received) into a
+   per-replica histogram. Once both groups have `min_requests` timed answers, the canary
+   fails if its p95 is above `max(stable p95 x (1 + max_p95_increase), stable p95 +
+   latency_slack_ms)`, or above `max_p95_ms` if you set one. This catches the build that
+   made a query 10x slower: no errors, every probe green, just slow for every user.
+5. Failure, a canary replica that dies, or `canary abort` puts the split back to 0% and
    stops the canary replicas. The stable replicas were never touched. Otherwise, after
    the last step, traffic switches fully, the same way a rolling deploy does.
 
 Self-healing keeps running during a canary, and only one release runs at a time (a
 deploy request during a canary gets HTTP 409). The dashboard shows the split, both error rates and Promote/Abort
-buttons; its "Deploy flaky build" button ships a sample build where 1 in 3 requests fails.
+buttons, plus a p95 column and the latency limit; its "Deploy flaky build" button ships a
+sample build where 1 in 3 requests fails, and "Deploy slow build" one whose `/work`
+answers correctly but 300 ms late.
 
 **Measured** (`tests/test_zero_downtime.py`, real processes behind the real proxy, every
 request a new visitor, 3 runs on 2026-12-14): that flaky build released as a canary
@@ -134,13 +145,46 @@ about 1,250 requests failed during the whole deploy (0.3 to 0.4%)**. The same bu
 plain rolling deploy passed every check, went live, and then failed **33.3 to 33.4%** of
 requests.
 
+**Measured, latency** (same test file, 4 runs on 2026-12-16, SQLite and Postgres): a build
+whose `/work` is 300 ms slower with **zero errors** passes readiness and the smoke test.
+Released as a canary it was rolled back on p95 (canary 395 ms vs stable 5 to 9 ms, limit 30
+to 34 ms) after 10 or 11 of 750 to 880 requests had reached it, and **0 requests failed**. As a plain rolling deploy the
+same build went live and every request took about 0.30 s.
+
+<p align="center"><img src="docs/latency-gate.png" alt="Dashboard after a slow build was released as a canary: 0 errors, but canary p95 395 ms against stable 8 ms and a 32 ms limit, so it was rolled back" width="85%" /></p>
+
 <p align="center"><img src="docs/canary.png" alt="Dashboard after a flaky build was released as a canary: 2 of 5 canary requests failed (40%) against 0 of 9 on stable, so it was rolled back and v2 kept serving" width="85%" /></p>
 
 Limits, honestly: the gate needs traffic, so on a quiet app a canary with no errors passes
-on its health checks alone (and one with any error but under `min_requests` fails). Only
-error rate is judged, not latency. If the deployer restarts mid-canary, the deploy is
+on its health checks alone (and one with any error but under `min_requests` fails).
+Latency is likewise only judged after `min_requests` timed answers in each group. p95 is
+estimated from histogram buckets the way Prometheus does it, so it is off by at most one
+bucket's width (the 300 ms build reads as 395 ms because it falls in the 300 to 400 ms
+bucket); the gate compares buckets, which is what matters for pass or fail. If the deployer restarts mid-canary, the deploy is
 marked interrupted and the stable version is restored; the canary replicas are left
 running until you stop them.
+
+## Prometheus metrics
+
+The control API serves `GET /metrics` (port 8097, next to the dashboard; not on the traffic
+proxy, so your own app's `/metrics` keeps working behind it). For every replica serving
+right now, labelled `version`, `role` (`stable` or `canary`) and `port`:
+
+- `deploy_proxy_requests_total` and `deploy_proxy_errors_total` (5xx or unreachable)
+- `deploy_proxy_request_duration_seconds` histogram (the same one the canary gate reads)
+- `deploy_replicas_healthy`, `deploy_replicas_desired`, `deploy_canary_percent`,
+  `deploy_live_version_info{version=...}`
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: deployer
+    static_configs: [{targets: ["127.0.0.1:8097"]}]
+```
+
+p95 per version, as PromQL:
+`histogram_quantile(0.95, sum by (version, le) (rate(deploy_proxy_request_duration_seconds_bucket[5m])))`.
+Counters belong to a replica, so they start at 0 for every new release; `rate()` handles that.
 
 ## Immutable releases and one-command rollback
 
@@ -277,6 +321,7 @@ regression test).
 | Switch traffic when | all new replicas pass readiness **and** a smoke test on your critical paths | new instance answers its health check (`GET /up` by default) | checks pass; by default it waits 10 s per container |
 | Failed release | automatic rollback, old replicas never stopped | deploy exits non-zero, no switch | traffic moves only after checks pass |
 | Canary release | % steps with a sticky per-user split, automatic rollback on error rate vs stable | percentage or allowlist "rollout" split by a `kamal-rollout` cookie; you observe and adjust it yourself (per a [third-party summary of its code](https://www.greptile.com/grepository/basecamp/kamal-proxy/docs/traffic-controls), not verified against upstream docs) | not covered in its zero-downtime docs |
+| Canary latency gate | p95 vs stable (relative, with a noise floor) and an optional absolute ceiling, from the proxy's own histograms | not covered in its README | not covered in its zero-downtime docs |
 | Self-healing at runtime | liveness monitor restarts dead replicas | not covered in its README | not covered in its zero-downtime docs |
 | Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
 | Roll back to an earlier version | `rollback` starts any of the last `keep` releases from its own copy, through readiness and smoke test | `kamal rollback VERSION` restarts an old container still on the host; old containers are pruned after 3 days by default ([docs](https://kamal-deploy.org/docs/commands/rollback)) | not covered in its zero-downtime docs |
@@ -420,12 +465,10 @@ simulated (for lack of a cluster) is the *deploy target* — handled by the cont
   the remaining step is a `Deployment` (rolling `maxSurge`/`maxUnavailable`, readiness/liveness
   probes) plus a CI job running `kubectl rollout status` + `kubectl rollout undo` on a failed
   smoke test — which is exactly the controller's logic, expressed against a real cluster.
-- **Canary**: the proxy now makes this possible; shift a small % of traffic to the new version first and watch error
-  rate before full rollout (a stretch the current all-or-nothing rollout doesn't do).
-- **Deploy-correlated observability**: Prometheus + Grafana to answer "did error rate spike right
-  after this deploy?" — pair it with the observability pipeline (Project 6).
-- **Progressive delivery with metrics gates** (Argo Rollouts / Flagger style) so rollback triggers
-  on real SLO breaches, not just a synthetic smoke test.
+- **Deploy-correlated observability**: `/metrics` now exports per-version request, error and
+  latency counters; the next step is a Grafana dashboard that marks deploys on the graphs.
+- **Progressive delivery on a cluster**: the canary here already gates on error rate and p95
+  from real traffic; on Kubernetes the same rules map to Argo Rollouts or Flagger analysis.
 
 ## Configuration
 
@@ -433,7 +476,10 @@ All settings are environment variables (see `.env.example`): `DATABASE_URL` (def
 SQLite at `.data/deploy.db`), `RESTORE_ON_BOOT` (1), `API_PORT`
 (8097), `PROXY_PORT` (8098), `DEPLOY_SPEC`, `DRAIN_SECONDS`, `READINESS_TIMEOUT`,
 `SMOKE_ATTEMPTS`, `LIVENESS_INTERVAL`, `TRAFFIC_PROBE_INTERVAL`, `RELEASES_DIR`
-(`.data/releases`, `/data/releases` in Docker), and `DEPLOY_API_TOKEN`.
+(`.data/releases`, `/data/releases` in Docker), the `CANARY_*` defaults for `deploy --canary`
+(`CANARY_STEPS` 25,50, `CANARY_STEP_SECONDS` 10, `CANARY_MAX_ERROR_RATE` 0.05,
+`CANARY_MIN_REQUESTS` 5, `CANARY_MAX_P95_INCREASE` 0.5 or `off`, `CANARY_LATENCY_SLACK_MS`
+25, `CANARY_MAX_P95_MS` unset) and `DEPLOY_API_TOKEN`.
 If you expose the control plane beyond localhost, set `DEPLOY_API_TOKEN`; see
 [SECURITY.md](SECURITY.md).
 
