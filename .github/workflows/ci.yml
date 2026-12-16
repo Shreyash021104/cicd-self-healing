@@ -40,7 +40,7 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/deploydb
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -79,7 +79,7 @@ jobs:
       # Loopback only and thrown away with the runner; not a secret.
       DEPLOY_API_TOKEN: e2e-token
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -148,7 +148,7 @@ jobs:
       contents: read
       packages: write   # to push to GitHub Container Registry
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v3
 
