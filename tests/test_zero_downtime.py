@@ -10,7 +10,7 @@ import pytest
 import uvicorn
 
 from app.controller import Controller
-from app.pod import flaky_pod_factory, real_pod_factory
+from app.pod import flaky_pod_factory, real_pod_factory, slow_pod_factory
 from app.proxy import TrafficStats, make_proxy
 from app.spec import Canary
 
@@ -119,3 +119,26 @@ def test_flaky_release_canary_limits_the_blast_radius(stack):
     assert failed > 0.2 * len(after)
     print(f"rolling: {failed} of {len(after)} requests failed after the switch "
           f"({failed / len(after):.1%})")
+
+
+def test_slow_release_is_caught_by_the_latency_gate(stack):
+    """A build whose critical path is 300 ms slower, with zero errors: it passes
+    readiness and the smoke test. As a canary, real users' p95 gives it away and it is
+    rolled back; no request fails at any point."""
+    ctl = stack
+    assert ctl.deploy("v1")["status"] == "deployed"
+    plan = Canary(steps=[25, 50], step_seconds=6, min_requests=10)
+
+    with Hammer(new_visitors=True) as h:
+        r = ctl.deploy("slow", factory=slow_pod_factory(300), canary=plan)
+        time.sleep(0.5)
+    assert r["status"] == "rolled_back" and "p95 latency" in r["note"], r["note"]
+    assert ctl.current_version == "v1"
+    lat = r["canary"]["latency"]
+    assert lat["canary_p95_ms"] > 250 and lat["stable_p95_ms"] < 100, lat
+    assert all(c == 200 for c, _ in h.results), "a request failed"
+    assert h.results[-1] == (200, "v1")
+    slow_served = sum(1 for _, v in h.results if v == "slow")
+    print(f"\nlatency gate: canary p95 {lat['canary_p95_ms']} ms vs stable "
+          f"{lat['stable_p95_ms']} ms (limit {lat['limit_ms']} ms); {slow_served} of "
+          f"{len(h.results)} requests went to the slow build, 0 failed")

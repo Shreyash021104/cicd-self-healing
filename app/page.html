@@ -35,7 +35,7 @@
   label.opt{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;margin:2px 0 8px;}
   .split{display:flex;height:14px;border-radius:4px;overflow:hidden;margin:10px 0 4px;background:#2a3446;}
   .split .st{background:var(--blue);} .split .ca{background:var(--amber);}
-  .cmp td{font-family:ui-monospace,monospace;} .over{color:var(--red);font-weight:700;}
+  .cmp td{font-family:ui-monospace,monospace;white-space:nowrap;} .over{color:var(--red);font-weight:700;}
   .s-interrupted{color:var(--amber);background:rgba(245,166,35,.14);}
   .b-rb{background:#2a3446;color:var(--fg);padding:5px 10px;font-size:12px;margin:0;}
   .cur{color:var(--green);font-weight:700;font-size:11px;}
@@ -68,10 +68,11 @@
         <div><b class="mono" id="cver">—</b> <span class="sub" id="cphase"></span></div>
         <div class="split"><div class="st" id="cst"></div><div class="ca" id="cca"></div></div>
         <div class="sub" id="cstep"></div>
-        <table class="cmp" style="margin-top:8px"><thead><tr><th></th><th>Requests</th><th>Failed</th><th>Error rate</th></tr></thead>
-          <tbody><tr><td>stable</td><td id="sreq">0</td><td id="serr">0</td><td id="srate">—</td></tr>
-                 <tr><td>canary</td><td id="creq">0</td><td id="cerr">0</td><td id="crate">—</td></tr></tbody></table>
+        <table class="cmp" style="margin-top:8px"><thead><tr><th></th><th>Requests</th><th>Failed</th><th>Error rate</th><th>p95</th></tr></thead>
+          <tbody><tr><td>stable</td><td id="sreq">0</td><td id="serr">0</td><td id="srate">—</td><td id="sp95">—</td></tr>
+                 <tr><td>canary</td><td id="creq">0</td><td id="cerr">0</td><td id="crate">—</td><td id="cp95">—</td></tr></tbody></table>
         <div class="sub" id="climit" style="margin-top:6px"></div>
+        <div class="sub" id="clatlimit"></div>
         <div id="cbuttons" style="margin-top:6px">
           <button class="b-promote" id="promote">Promote now</button>
           <button class="b-abort" id="abort">Abort canary</button>
@@ -83,9 +84,10 @@
         <label class="opt"><input type="checkbox" id="usecanary" checked /> release as a canary (a slice of users first)</label>
         <button class="b-good" id="good">Deploy healthy build</button>
         <button class="b-flaky" id="flaky">Deploy flaky build</button>
+        <button class="b-flaky" id="slow">Deploy slow build</button>
         <button class="b-bad" id="bad">Deploy broken build</button>
         <button class="b-crash" id="crash">Crash a replica</button>
-        <div class="sub" style="margin-top:4px">flaky: 1 in 3 requests fail; it passes readiness and the smoke test, only a canary catches it</div>
+        <div class="sub" style="margin-top:4px">flaky: 1 in 3 requests fail; slow: every answer 300 ms late, no errors. Both pass readiness and the smoke test; only a canary catches them</div>
         <div id="msg"></div>
       </div>
       <div class="panel">
@@ -178,13 +180,21 @@ function renderCanary(c) {
   $("climit").textContent = c.limit != null
     ? `limit: canary error rate ≤ ${(100*c.limit).toFixed(1)}% (stable + ${(100*c.max_error_rate).toFixed(0)} points), judged after ${c.min_requests} requests`
     : "";
+  const L = c.latency || {}, ms = v => v == null ? "—" : v.toFixed(0) + " ms";
+  $("sp95").textContent = ms(L.stable_p95_ms); $("cp95").textContent = ms(L.canary_p95_ms);
+  $("cp95").className = (L.limit_ms != null && L.canary_p95_ms != null && L.canary_p95_ms > L.limit_ms) ? "over" : "";
+  const rules = [];
+  if (c.max_p95_increase != null) rules.push(`≤ stable + ${(100*c.max_p95_increase).toFixed(0)}% (gaps under ${c.latency_slack_ms} ms ignored)`);
+  if (c.max_p95_ms != null) rules.push(`≤ ${c.max_p95_ms} ms`);
+  $("clatlimit").textContent = !rules.length ? "latency not judged"
+    : `limit: canary p95 ${rules.join(" and ")}` + (L.limit_ms != null ? ` = ${L.limit_ms.toFixed(0)} ms now` : `, judged after ${c.min_requests} timed requests in each group`);
   $("cbuttons").style.display = running ? "" : "none";
   $("cresult").textContent = c.result ? "result: " + c.result : "";
 }
 
 let token = "";   // kept in memory only, never written to storage
 async function act(url, body, label) {
-  ["good","flaky","bad","crash"].forEach(id=>$(id).disabled=true);
+  ["good","flaky","slow","bad","crash"].forEach(id=>$(id).disabled=true);
   $("msg").textContent = label;
   try {
     const send = () => {
@@ -199,11 +209,12 @@ async function act(url, body, label) {
     }
     if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.detail || ("request failed: " + r.status)); }
   }
-  finally { ["good","flaky","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
+  finally { ["good","flaky","slow","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
 }
 const strategy = () => $("usecanary").checked ? "canary" : "rolling";
 $("good").onclick = () => act("/api/deploy", {broken:false, strategy:strategy()}, "deploying healthy build…");
 $("flaky").onclick = () => act("/api/deploy", {flaky:true, strategy:strategy()}, "deploying flaky build…");
+$("slow").onclick = () => act("/api/deploy", {slow:true, strategy:strategy()}, "deploying slow build…");
 $("bad").onclick = () => act("/api/deploy", {broken:true, strategy:strategy()}, "deploying broken build (watch it roll back)…");
 async function canaryCmd(action) {
   const h = {}; if (token) h["authorization"] = "Bearer " + token;

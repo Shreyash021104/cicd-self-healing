@@ -52,19 +52,27 @@ class Probe(BaseModel):
 
 class Canary(BaseModel):
     """Canary release: after readiness and the smoke test pass, send only a slice of
-    real user traffic to the new version, compare its error rate with the stable
-    version's, and switch fully only if it holds up.
+    real user traffic to the new version, compare its error rate and its p95 latency
+    with the stable version's, and switch fully only if it holds up.
 
         canary:
           steps: [10, 50]        # % of traffic per step, increasing
           step_seconds: 30       # how long each step is watched
           max_error_rate: 0.05   # canary may fail at most 5 points more than stable
           min_requests: 20       # below this, any canary failure fails the canary
+          max_p95_increase: 0.5  # canary p95 may be at most 50% slower than stable
+          latency_slack_ms: 25   # ...but differences under 25 ms never fail it
+          max_p95_ms: 800        # optional hard ceiling on the canary's p95
     """
     steps: list[int] = Field(default_factory=lambda: [10, 50], min_length=1, max_length=10)
     step_seconds: float = Field(30, gt=0, le=3600)
     max_error_rate: float = Field(0.05, ge=0, le=1)
     min_requests: int = Field(20, ge=1, le=1_000_000)
+    # Latency gate. Relative to stable by default (a slow shared database slows both
+    # versions and does not blame the new code); null turns the relative check off.
+    max_p95_increase: float | None = Field(0.5, ge=0, le=100)
+    latency_slack_ms: float = Field(25, ge=0, le=60_000)
+    max_p95_ms: float | None = Field(None, gt=0, le=600_000)
 
     @field_validator("steps")
     @classmethod
@@ -75,10 +83,30 @@ class Canary(BaseModel):
             raise ValueError("canary steps must increase, for example [10, 50]")
         return v
 
+    def latency_limit_ms(self, stable_p95_ms: float | None) -> float | None:
+        """The highest canary p95 (ms) that still passes, or None if latency is not
+        judged (no rule set, or no stable p95 for the relative rule and no ceiling)."""
+        limits = []
+        if self.max_p95_increase is not None and stable_p95_ms is not None:
+            limits.append(max(stable_p95_ms * (1 + self.max_p95_increase),
+                              stable_p95_ms + self.latency_slack_ms))
+        if self.max_p95_ms is not None:
+            limits.append(self.max_p95_ms)
+        return min(limits) if limits else None
+
+    def describe_latency(self) -> str:
+        parts = []
+        if self.max_p95_increase is not None:
+            parts.append(f"p95 at most +{self.max_p95_increase:.0%} over stable "
+                         f"with gaps under {self.latency_slack_ms:g} ms ignored")
+        if self.max_p95_ms is not None:
+            parts.append(f"p95 at most {self.max_p95_ms:g} ms")
+        return ", ".join(parts) or "latency not judged"
+
     def describe(self) -> str:
         return (f"steps {'/'.join(f'{s}%' for s in self.steps)}, {self.step_seconds:g}s each, "
                 f"max error rate +{self.max_error_rate:.0%} over stable, "
-                f"min {self.min_requests} requests")
+                f"{self.describe_latency()}, min {self.min_requests} requests")
 
 
 class Release(BaseModel):

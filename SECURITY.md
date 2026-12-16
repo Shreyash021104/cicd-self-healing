@@ -38,6 +38,11 @@ commit, steps to reproduce, and the impact you observed.
 - On restart the deployer only re-attaches to (and may later stop) a recorded process if
   its pid still runs the exact command it started and answers the health check on the
   recorded port, so a pid reused by an unrelated process is never signalled.
+- Read-only endpoints (`/api/status`, `/api/releases`, `/api/deploys/{id}` and the
+  Prometheus `/metrics`) need no token. They show version labels, replica ports and
+  request, error and latency counts, never code, specs or environment variables. If that
+  is too much for your network, keep the control API on `127.0.0.1` (the default) and
+  let Prometheus scrape it locally, or put it behind an authenticating reverse proxy.
 - The traffic proxy forwards to replicas on `127.0.0.1` only. It caps request
   bodies at 10 MB and strips hop-by-hop headers. Put TLS in front of it (a
   reverse proxy such as Caddy or nginx) for internet traffic.

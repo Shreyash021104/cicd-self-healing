@@ -316,3 +316,16 @@ def test_ci_upload_end_to_end(live_server, tmp_path, monkeypatch, capsys):
     assert cli(["deploy", "--bundle", str(good), "--url", live_server, "--version",
                 "sha3", "--no-canary"]) == 0
     assert _serving(live_server) == {"good"}
+
+
+def test_summary_shows_canary_p95():
+    from app.remote import summary_markdown
+    result = {"status": "rolled_back", "version": "slow1", "id": 7, "strategy": "canary",
+              "note": "canary failed: p95 latency 395 ms ...",
+              "canary": {"phase": "failed", "result": "p95 latency 395 ms ...",
+                         "latency": {"canary_p95_ms": 395.0, "stable_p95_ms": 6.0,
+                                     "limit_ms": 31.0}}}
+    md = summary_markdown(result, None)
+    assert "| Canary p95 latency | 395 ms vs stable 6 ms, limit 31 ms |" in md
+    no_lat = {**result, "canary": {"phase": "passed", "result": "ok", "latency": None}}
+    assert "p95" not in summary_markdown(no_lat, None).split("| Canary |")[1]

@@ -10,7 +10,8 @@ Renaming is an open decision for Shreyash (see Open decisions).
 
 **Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, a smoke
 test on your critical path, canary releases judged on real error rates, automatic rollback,
-one-command rollback to any recent release, self-healing, and a GitHub Action that deploys
+one-command rollback to any recent release, a canary gate on errors and p95 latency,
+self-healing, Prometheus metrics, and a GitHub Action that deploys
 on every push, with a dashboard that shows the number of failed requests (it should be 0).
 
 **Problem:** Small apps on a single server are usually deployed with "stop, pull, start",
@@ -27,6 +28,7 @@ server, and students who want to understand how rolling deploys actually work.
 | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting. |
 | [Kamal](https://kamal-deploy.org/docs/commands/rollback) rollback | `kamal rollback VERSION` restarts an old container still on the host, "Nothing needs to be downloaded"; old containers "pruned after 3 days" | Same idea without Docker: a copy of the app folder per release, kept by count (`keep`, default 5), started through readiness and smoke test. |
 | [Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis) | Kubernetes progressive delivery; a failed analysis "causes the Rollout to abort, setting the canary weight back to zero" | Needs a cluster and a metrics provider. We do the same gate on one box with counters from our own proxy. |
+| [Flagger](https://fluxcd.io/flagger/usage/metrics) | Kubernetes canaries with two builtin checks, "HTTP request success rate and duration" (P99 in ms, example max 500) | Needs a cluster, a mesh or ingress and Prometheus. We judge errors and p95 (relative to stable, or an absolute ceiling) from our own proxy's histograms, no Prometheus needed. |
 | [dokku/github-action](https://github.com/dokku/github-action) | Deploys from GitHub Actions by git push over SSH; requires `ssh_private_key` "that has push access to the Dokku instance" | Our Action uploads the folder over HTTPS with an API token; no SSH key on the runner, job fails if the release rolled back, summary shows the event log. |
 | [Helm](https://www.cncf.io/announcements/2020/04/30/cloud-native-computing-foundation-announces-helm-graduation/) + Kubernetes | Package manager and rollouts on a cluster | Requires a cluster. Also the source of our naming conflict. |
 
@@ -47,36 +49,37 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 
 ## Executive status
 
-| Seat | Status (2026-12-16) | Top risk |
+| Seat | Status (2026-12-16 22:10) | Top risk |
 |---|---|---|
-| CEO | Deploy on push shipped; the product now covers CI to production | No users yet; name conflict |
-| CPO | Job summary with result, traffic and event log; outputs to branch on | Users must publish the control API over HTTPS themselves |
-| CTO | 120 tests on SQLite and Postgres; CI runs the real action against a real deployer | Canary judges errors only, not latency (next) |
-| CISO | Uploads need a configured token (403 otherwise); token never sent over plain http; safe extraction | The token now equals code execution; private vulnerability reporting still off |
-| COO | Action needs no installs; example workflow with `concurrency` and read-only permissions | `@main` moves: no tagged release to pin |
-| CMO | README section with a real run and a dokku comparison row | Launch blocked on name and release |
-| CFO | Upload and unpacked size capped by `release.max_mb`; 0.8 s per deploy of the example | Big app folders times `keep` on a small VPS disk |
-| GC | Standard library only; no third-party action code copied | "Helm" is a CNCF project name in the same field |
+| CEO | Canary now checks errors and latency, like Flagger's two builtins | No users yet; name conflict |
+| CPO | Dashboard shows p95 for both groups and the limit; "Deploy slow build" demo | Smoke checks still look at status codes only |
+| CTO | 136 tests on SQLite and Postgres; latency gate tested with real processes | p95 is a bucket estimate (error up to one bucket width) |
+| CISO | `/metrics` read-only like `/api/status`, labels escaped, documented | Private vulnerability reporting still off |
+| COO | No new services, no new dependencies | `@main` moves: no tagged release to pin |
+| CMO | `/metrics` works with existing Prometheus/Grafana; README has measured latency numbers | Launch blocked on name and release |
+| CFO | Retired replicas' counters are dropped, memory stays flat | Big app folders times `keep` on a small VPS disk |
+| GC | No new dependencies, no code copied | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] Canary gate on latency (p95 vs stable), not only errors. (CTO/CPO) Next.
-2. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
-3. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO)
-4. [ ] Prometheus `/metrics` on the proxy (requests, errors, latency by version), reusing the per-replica counters. (CTO)
-5. [ ] Per-deploy detail page: events, traffic numbers and the spec diff against the previous release. (CPO)
+1. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO) Next.
+2. [ ] Per-deploy detail page: events, traffic numbers, canary p95 and the spec diff against the previous release. (CPO)
+3. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
+4. [ ] Grafana dashboard JSON for `/metrics` with deploy annotations. (CMO/CTO)
+5. [ ] Per-path latency rules in the canary (for example only `/api/*`). (CTO)
 6. [ ] Clean up canary replicas left by a deployer that died mid-canary. (CTO)
 7. [ ] Contributor kit: CODE_OF_CONDUCT and 3-5 good first issues (templates done). (COO/CMO)
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
 10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
-11. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
-12. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
-13. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
-14. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-15. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-16. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-17. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+11. [x] Canary latency gate (p95 vs stable, slack floor, optional ceiling) + Prometheus `/metrics` + slow-build demo. (CTO/CPO/CMO) 2026-12-16 22:10
+12. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
+13. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
+14. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+15. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+16. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+17. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+18. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -133,6 +136,8 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 - Dokku GitHub Actions docs, example step "Push to dokku" with `ssh_private_key`: https://dokku.com/docs/deployment/continuous-integration/github-actions/ (read 2026-12-16)
 - Python tarfile docs, `data` filter "disallows some dangerous features such as links to absolute paths or paths outside of the destination"; default filter since 3.14: https://docs.python.org/3/library/tarfile.html (read 2026-12-16)
 - GitHub workflow commands, job summary via `GITHUB_STEP_SUMMARY`, outputs via `GITHUB_OUTPUT`: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands (stored copy 2026-11-01, read 2026-12-16; the 1 MiB per-step summary limit was not verified against the page text)
+- Flagger metrics docs, builtin checks "HTTP request success rate and duration", duration is "maximum req duration P99" in "milliseconds", example `thresholdRange: max: 500`: https://fluxcd.io/flagger/usage/metrics (read 2026-12-16)
+- Prometheus histograms and summaries, `histogram_quantile()` "applies linear interpolation"; "Error is limited in the dimension of observed values by the width of the relevant bucket": https://next.prometheus.io/docs/practices/histograms/ (mirror of the Prometheus docs, read 2026-12-16; the page predates native histograms)
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
 ## Decision Log
@@ -158,3 +163,7 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
   deploy: the server only ever copied its own folder. Shipped a GitHub Action that uploads
   the code over HTTPS (no SSH key), fails the job on rollback and writes a job summary.
   CTO wanted the canary latency gate; it is next. CISO made a configured token mandatory.
+- **2026-12-16 22:10** Sixth meeting ([minutes](meetings/2026-12-16-2210.md)). A build
+  that is 300 ms slower with zero errors passed every check. Shipped a canary p95 gate
+  (on by default, relative to stable with a 25 ms floor) plus Prometheus `/metrics`.
+  COO wanted a tagged release (Shreyash's call); CTO moved to default-on after debate.
