@@ -85,10 +85,19 @@
         <button class="b-good" id="good">Deploy healthy build</button>
         <button class="b-flaky" id="flaky">Deploy flaky build</button>
         <button class="b-flaky" id="slow">Deploy slow build</button>
+        <button class="b-bad" id="wrong">Deploy wrong-answer build</button>
         <button class="b-bad" id="bad">Deploy broken build</button>
         <button class="b-crash" id="crash">Crash a replica</button>
-        <div class="sub" style="margin-top:4px">flaky: 1 in 3 requests fail; slow: every answer 300 ms late, no errors. Both pass readiness and the smoke test; only a canary catches them</div>
+        <div class="sub" style="margin-top:4px">flaky: 1 in 3 requests fail; slow: every answer 300 ms late, no errors. Both pass readiness and the smoke test; only a canary catches them. wrong-answer: HTTP 200 with <span class="mono">"result": "error"</span>; a status-only check passes it, the smoke check's JSON rule does not</div>
         <div id="msg"></div>
+      </div>
+      <div class="panel">
+        <h2>Smoke checks</h2>
+        <div class="sub" style="margin-bottom:8px">run on every new replica before it gets users. A failure rolls the deploy back and says which check failed and why.</div>
+        <table><thead><tr><th>Check</th><th>Expects</th></tr></thead><tbody id="checks"></tbody></table>
+        <div class="sub" id="lastsmoke" style="margin-top:8px"></div>
+        <button class="b-rb" id="runsmoke" style="margin-top:8px">Run checks on live replicas now</button>
+        <table id="smokeres" style="margin-top:8px;display:none"><thead><tr><th>Rep</th><th>Check</th><th>Result</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="panel">
         <h2>Releases</h2>
@@ -133,6 +142,7 @@ async function refresh() {
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
   renderReleases(s.releases || []);
+  renderSmoke(s.smoke);
   $("feed").innerHTML = s.events.map(e=>{
     const m = e.message;
     const cls = e.kind==="heal" || e.kind==="restore" ? "heal"
@@ -157,6 +167,30 @@ function renderReleases(rows) {
     if (confirm(`Start release #${b.dataset.id} (${b.dataset.ver}) again? It goes through readiness and the smoke test first.`))
       act("/api/rollback", {id: Number(b.dataset.id)}, `rolling back to ${b.dataset.ver}…`);
   });
+}
+
+function renderSmoke(sm) {
+  if (!sm) return;
+  $("checks").innerHTML = sm.checks.map(c => `<tr><td class="mono">${esc(c.check)}</td>
+    <td style="color:var(--muted)">${esc(c.expects)}</td></tr>`).join("");
+  const L = sm.last;
+  $("lastsmoke").innerHTML = !L ? "no smoke test has run yet"
+    : L.ok ? `<span style="color:var(--green)">last run passed</span> for ${esc(L.version)} on ${L.replicas} replica(s)`
+    : `<span class="over">last run FAILED</span> for ${esc(L.version)}: ${esc(L.failures[0] || "")}`
+      + (L.failures.length > 1 ? ` (and ${L.failures.length - 1} more)` : "");
+}
+async function runSmoke() {
+  $("runsmoke").disabled = true;
+  try {
+    const send = () => fetch("/api/smoke", {method:"POST", headers: token ? {"authorization":"Bearer " + token} : {}});
+    let r = await send();
+    if (r.status === 401) { token = prompt("This control plane needs its API token (DEPLOY_API_TOKEN):") || ""; if (token) r = await send(); }
+    const d = await r.json().catch(()=>({}));
+    if (!r.ok) { alert(d.detail || ("request failed: " + r.status)); return; }
+    $("smokeres").style.display = "";
+    $("smokeres").querySelector("tbody").innerHTML = d.results.map(x => `<tr><td>${x.replica}</td><td class="mono">${esc(x.check)}</td>
+      <td style="color:${x.ok ? "var(--green)" : "var(--red)"}">${x.ok ? `pass, ${x.ms.toFixed(0)} ms` : esc(x.reason)}</td></tr>`).join("");
+  } finally { $("runsmoke").disabled = false; refresh(); }
 }
 
 const pct = (n, d) => d ? (100 * n / d).toFixed(1) + "%" : "—";
@@ -194,7 +228,7 @@ function renderCanary(c) {
 
 let token = "";   // kept in memory only, never written to storage
 async function act(url, body, label) {
-  ["good","flaky","slow","bad","crash"].forEach(id=>$(id).disabled=true);
+  ["good","flaky","slow","wrong","bad","crash"].forEach(id=>$(id).disabled=true);
   $("msg").textContent = label;
   try {
     const send = () => {
@@ -209,12 +243,14 @@ async function act(url, body, label) {
     }
     if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.detail || ("request failed: " + r.status)); }
   }
-  finally { ["good","flaky","slow","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
+  finally { ["good","flaky","slow","wrong","bad","crash"].forEach(id=>$(id).disabled=false); $("msg").textContent=""; await refresh(); }
 }
 const strategy = () => $("usecanary").checked ? "canary" : "rolling";
 $("good").onclick = () => act("/api/deploy", {broken:false, strategy:strategy()}, "deploying healthy build…");
 $("flaky").onclick = () => act("/api/deploy", {flaky:true, strategy:strategy()}, "deploying flaky build…");
 $("slow").onclick = () => act("/api/deploy", {slow:true, strategy:strategy()}, "deploying slow build…");
+$("wrong").onclick = () => act("/api/deploy", {wrong:true, strategy:strategy()}, "deploying wrong-answer build (watch the smoke check catch it)…");
+$("runsmoke").onclick = runSmoke;
 $("bad").onclick = () => act("/api/deploy", {broken:true, strategy:strategy()}, "deploying broken build (watch it roll back)…");
 async function canaryCmd(action) {
   const h = {}; if (token) h["authorization"] = "Bearer " + token;

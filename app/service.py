@@ -12,6 +12,8 @@ bad:
   FLAKY_WORK=N    — every Nth /work request 500s, the first one succeeds. Passes
                     readiness AND the smoke test, fails real users under load:
                     the case only a canary with an error-rate gate catches.
+  WRONG_WORK=1    — /work answers 200 quickly but with the wrong result. Passes a
+                    status-only check; a smoke check with expect_json catches it.
   SLOW_WORK_MS=N  — /work answers correctly but N ms late. Passes readiness and the
                     smoke test with 0 errors: the case only a latency gate catches.
 """
@@ -27,6 +29,7 @@ BROKEN_HEALTH = os.getenv("BROKEN_HEALTH") == "1"
 BROKEN_WORK = os.getenv("BROKEN_WORK") == "1"
 FLAKY_EVERY = int(os.getenv("FLAKY_WORK") or 0)
 SLOW_MS = float(os.getenv("SLOW_WORK_MS") or 0)
+WRONG_WORK = os.getenv("WRONG_WORK") == "1"
 _calls = {"n": 0}
 
 app = FastAPI()
@@ -44,6 +47,9 @@ async def work():
     if BROKEN_WORK:
         return Response('{"error":"critical path broken"}', status_code=500,
                         media_type="application/json")
+    if WRONG_WORK:
+        return {"result": "error", "detail": "price lookup returned nothing",
+                "version": VERSION}
     if SLOW_MS > 0:
         await asyncio.sleep(SLOW_MS / 1000)
     _calls["n"] += 1

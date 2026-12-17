@@ -10,8 +10,9 @@ safety as code changes.
     replicas: 2
     env: {GREETING: "hi"}
     health: {path: /health}
-    smoke:
+    smoke:                                           # see Probe for every option
       - {path: /, expect_status: 200}
+      - {path: /api/items, expect_json: {ok: true}, max_ms: 500}
     canary: {steps: [10, 50], step_seconds: 30}      # optional, see Canary
     release: {keep: 5}                               # optional, see Release
 
@@ -22,12 +23,14 @@ service (``app/service.py``) is deployed, which is what the demo uses.
 """
 from __future__ import annotations
 
+import re
 import shlex
 import sys
 from pathlib import Path
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .bundle import DEFAULT_EXCLUDE
 
@@ -38,9 +41,37 @@ class SpecError(ValueError):
     """The spec file is missing or invalid. The message is safe to show users."""
 
 
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+
 class Probe(BaseModel):
+    """One HTTP check. The health probe usually needs only ``path``; smoke checks can
+    test a real user action and what came back:
+
+        smoke:
+          - path: /api/orders
+            name: place an order          # optional label for logs and the dashboard
+            method: POST                  # GET (default), HEAD, POST, PUT, PATCH, DELETE, OPTIONS
+            headers: {Authorization: "Bearer ${SMOKE_TOKEN}"}   # ${VAR} from the deployer's env
+            body: {item: "test-sku", qty: 1}   # a mapping or list is sent as JSON, a string as is
+            expect_status: 201
+            expect_json: {status: "ok", items.0.qty: 1}   # dotted paths, exact values
+            expect_text: "order"          # the body must contain this text
+            max_ms: 500                   # fail if the answer takes longer
+            timeout: 5                    # seconds to wait for an answer (default 2)
+    """
+    model_config = ConfigDict(extra="forbid")
+
     path: str = "/health"
+    name: str | None = Field(None, min_length=1, max_length=80)
+    method: Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] = "GET"
+    headers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    body: str | dict | list | None = None
     expect_status: int = Field(200, ge=100, le=599)
+    expect_text: str | None = Field(None, min_length=1, max_length=1000)
+    expect_json: dict[str, Any] | None = Field(None, max_length=50)
+    max_ms: float | None = Field(None, gt=0, le=600_000)
+    timeout: float = Field(2, gt=0, le=120)
 
     @field_validator("path")
     @classmethod
@@ -48,6 +79,48 @@ class Probe(BaseModel):
         if not v.startswith("/") or "://" in v or any(c.isspace() for c in v):
             raise ValueError("probe path must be a URL path starting with '/'")
         return v
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _method(cls, v):
+        return v.upper() if isinstance(v, str) else v
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def _headers(cls, v):
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("headers must be a mapping of Name: value")
+        out = {}
+        for k, val in v.items():
+            k, val = str(k), "" if val is None else str(val)
+            if not _HEADER_NAME.match(k):
+                raise ValueError(f"header name {k!r} is not valid")
+            if "\r" in val or "\n" in val:
+                raise ValueError(f"header {k} must be a single line")
+            out[k] = val
+        return out
+
+    @field_validator("expect_json")
+    @classmethod
+    def _expect_json(cls, v):
+        if v is not None and (not v or any(not str(k) or ".." in str(k) for k in v)):
+            raise ValueError("expect_json maps dotted paths such as status or items.0.id "
+                             "to the exact value expected")
+        return v
+
+    @model_validator(mode="after")
+    def _consistent(self):
+        if self.method == "HEAD" and (self.expect_text is not None or self.expect_json):
+            raise ValueError("a HEAD answer has no body, so expect_text and expect_json "
+                             "cannot be used with method HEAD")
+        if self.body is not None and self.method in ("GET", "HEAD"):
+            raise ValueError(f"a {self.method} check cannot send a body; use POST, PUT or PATCH")
+        return self
+
+    def label(self) -> str:
+        return self.name or f"{self.method} {self.path}"
 
 
 class Canary(BaseModel):
@@ -189,7 +262,9 @@ def default_spec(replicas: int = 3) -> Spec:
         command=["{python}", "-m", "uvicorn", "app.service:app", "--host", "127.0.0.1",
                  "--port", "{port}", "--log-level", "error"],
         cwd=str(ROOT), replicas=replicas,
-        health=Probe(path="/health"), smoke=[Probe(path="/work")],
+        health=Probe(path="/health"),
+        # Status alone would pass a build that answers 200 with the wrong result.
+        smoke=[Probe(path="/work", name="do the work", expect_json={"result": "ok"})],
         # The sample's code ships inside the deployer itself, so there is nothing to copy.
         release=Release(snapshot=False),
     )

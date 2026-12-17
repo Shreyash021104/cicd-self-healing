@@ -73,6 +73,7 @@ class Controller:
         # (canary pairs, percent): swapped in one assignment, like _live.
         self._split: tuple[tuple[tuple[str, int], ...], int] = ((), 0)
         self.canary_state: dict | None = None          # live or last canary, for the UI
+        self.last_smoke: dict | None = None            # last smoke test outcome, for the UI
         self._canary_cmd: str | None = None            # "promote" | "abort" from the API
         self._port = base_port
         self.lock = threading.RLock()        # guards pods and the live set
@@ -126,12 +127,26 @@ class Controller:
             time.sleep(self.readiness_interval)
         return False
 
-    def _smoke(self, pods: list[Pod]) -> bool:
-        for _ in range(self.smoke_attempts):
-            if all(p.smoke() for p in pods):
-                return True
-            time.sleep(self.readiness_interval)
-        return False
+    def _smoke(self, pods: list[Pod], version: str = "") -> list[str]:
+        """Run the smoke checks on every new replica, retrying ``smoke_attempts`` times.
+        Returns [] when all passed, else one line per failure from the last attempt,
+        such as "replica 2: POST /api/orders: JSON status: expected "ok", got "error"
+        (HTTP 200, 12 ms)". The outcome is kept in ``last_smoke`` for the dashboard."""
+        failures: list[str] = []
+        for attempt in range(self.smoke_attempts):
+            failures = []
+            for i, p in enumerate(pods, 1):
+                check = getattr(p, "smoke_failures", None)
+                found = check() if check else ([] if p.smoke() else ["smoke check failed"])
+                failures += [f"replica {i}: {f}" for f in found]
+            if not failures:
+                break
+            if attempt + 1 < self.smoke_attempts:
+                time.sleep(self.readiness_interval)
+        self.last_smoke = {"version": version, "ok": not failures, "failures": failures[:20],
+                           "replicas": len(pods), "attempts": attempt + 1,
+                           "at": time.time()}
+        return failures
 
     def deploy(self, version: str, *, broken_health: bool = False, broken_work: bool = False,
                strategy: str = "rolling", factory=None, replicas: int | None = None,
@@ -172,11 +187,18 @@ class Controller:
 
                 # 2) Post-deploy smoke test on the critical path.
                 self.store.event(dep_id, "running post-deploy smoke test (critical path)")
-                if not self._smoke(new_pods):
+                failures = self._smoke(new_pods, version)
+                if failures:
                     for p in new_pods:
                         p.stop()
+                    for f in failures[:5]:
+                        self.store.event(dep_id, f"smoke check FAILED on {f}")
+                    if len(failures) > 5:
+                        self.store.event(dep_id, f"...and {len(failures) - 5} more failed checks")
                     self.store.event(dep_id, "smoke test FAILED — critical path broken — rolling back")
-                    return self._rolled_back(dep_id, "smoke test failed")
+                    first = failures[0].split(": ", 1)[-1]
+                    return self._rolled_back(dep_id, f"smoke test failed: {first}"[:300])
+                self.store.event(dep_id, f"smoke test passed on {len(new_pods)} replica(s)")
                 has_stable = bool(self.pods)
 
             # 3) Optional canary: real users on a slice of traffic, judged on errors.

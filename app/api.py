@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import releases
+from .checks import describe, run_check
 from .config import cfg
 from .controller import Controller
 from .db import open_store
@@ -110,10 +111,13 @@ def _spec_factory():
 SLOW_DEMO_MS = 300   # the "slow build" demo: /work answers 300 ms late, no errors
 
 
-def _current_spec(flaky: bool = False, slow: bool = False) -> tuple[Spec, Canary | None]:
+def _current_spec(flaky: bool = False, slow: bool = False,
+                  wrong: bool = False) -> tuple[Spec, Canary | None]:
     """The spec the next deploy uses, read fresh, plus its canary plan (or None)."""
     if not cfg.deploy_spec:
         spec = default_spec(cfg.replicas)
+        if wrong:   # demo: /work answers 200 with the wrong result
+            spec = spec.model_copy(update={"env": {**spec.env, "WRONG_WORK": "1"}})
         if flaky:   # demo: the sample service fails 1 in 3 requests
             spec = spec.model_copy(update={"env": {**spec.env, "FLAKY_WORK": "3"}})
         if slow:    # demo: the sample service answers correctly but slowly
@@ -195,6 +199,20 @@ def default_canary() -> Canary:
         raise SpecError(f"invalid CANARY_* settings: {e}") from None
 
 
+def _probe_path(spec: Spec) -> str:
+    """The dashboard's traffic trickle only sends GETs: use the first GET smoke check
+    without a body or headers, else the health path (never replays a POST check)."""
+    for p in spec.smoke_probes():
+        if p.method == "GET" and not p.headers:
+            return p.path
+    return spec.health.path
+
+
+def _check_rows(spec: Spec) -> list[dict]:
+    return [{"check": p.label(), "method": p.method, "path": p.path, "expects": describe(p)}
+            for p in spec.smoke_probes()]
+
+
 def backends() -> list[tuple[str, int]]:
     return _ctl.backends() if _ctl else []
 
@@ -266,7 +284,7 @@ async def lifespan(app: FastAPI):
     t.start()
     global _probe
     if cfg.traffic_probe_interval > 0:
-        path = load_spec(cfg.deploy_spec).smoke_probes()[0].path if cfg.deploy_spec else "/work"
+        path = _probe_path(load_spec(cfg.deploy_spec)) if cfg.deploy_spec else "/work"
         _probe = TrafficProbe(f"http://{cfg.proxy_host}:{cfg.proxy_port}{path}",
                               cfg.traffic_probe_interval)
         threading.Thread(target=_probe.run, args=(_monitor_stop,), daemon=True).start()
@@ -298,6 +316,9 @@ class DeployBody(BaseModel):
     # Demo only (sample service): /work answers 300 ms late, never fails. Passes the
     # smoke test; only the canary's latency gate catches it.
     slow: bool = False
+    # Demo only (sample service): /work answers 200 fast but with the wrong result.
+    # A status-only check passes it; the sample's expect_json smoke check catches it.
+    wrong: bool = False
     # None -> canary if deploy.yaml has a `canary:` section, else rolling.
     strategy: Literal["rolling", "canary"] | None = None
 
@@ -314,7 +335,7 @@ def _check_version(version: str | None):
 
 
 def _start(version: str | None, strategy: str | None, make_release, *, flaky: bool = False,
-           slow: bool = False, broken: bool = False) -> dict:
+           slow: bool = False, broken: bool = False, wrong: bool = False) -> dict:
     """Shared by folder and bundle deploys: pick the plan, make the release, roll out.
     ``make_release(spec, version)`` returns the release record (or raises ReleaseError)."""
     if _ctl.canary_running():
@@ -322,7 +343,7 @@ def _start(version: str | None, strategy: str | None, make_release, *, flaky: bo
                                                     "or abort it first")
     with _release_lock:
         try:
-            spec, spec_canary = _current_spec(flaky=flaky, slow=slow)
+            spec, spec_canary = _current_spec(flaky=flaky, slow=slow, wrong=wrong)
             if strategy == "rolling":
                 plan = None
             elif strategy == "canary":
@@ -353,7 +374,7 @@ def deploy(body: DeployBody):
     # A "broken" build is READY (health ok) but its critical path 500s: exactly the
     # case that passes CI and readiness yet must be caught post-deploy and rolled back.
     return _start(body.version, body.strategy, make_release, flaky=body.flaky,
-                  slow=body.slow, broken=body.broken)
+                  slow=body.slow, broken=body.broken, wrong=body.wrong)
 
 
 @app.post("/api/deploy/bundle", dependencies=[Depends(require_token)])
@@ -505,6 +526,30 @@ def canary_action(action: Literal["promote", "abort"]):
     return {"accepted": action}
 
 
+@app.post("/api/smoke", dependencies=[Depends(require_token)])
+def smoke_now():
+    """Run the live release's smoke checks against every serving replica now, with the
+    same rules a deploy uses, and return one result per check per replica. Needs the
+    token: checks may send POSTs that change data."""
+    with _ctl.lock:
+        pods = list(_ctl.pods)
+    if not pods:
+        raise HTTPException(status_code=409, detail="nothing is serving yet; deploy first")
+    fallback = _current_spec()[0]
+    results = []
+    for i, pod in enumerate(pods, 1):
+        spec = getattr(pod, "spec", None) or fallback
+        for probe in spec.smoke_probes():
+            r = run_check(probe, f"http://127.0.0.1:{pod.port}")
+            results.append({"replica": i, "version": pod.version, **r.to_dict()})
+    ok = all(r["ok"] for r in results)
+    _store.event(None, f"smoke checks run by hand on {len(pods)} replica(s): "
+                       + ("all passed" if ok else
+                          f"{sum(not r['ok'] for r in results)} of {len(results)} failed"),
+                 kind="smoke")
+    return {"ok": ok, "results": results}
+
+
 @app.get("/api/status")
 def status():
     return {"status": _ctl.status(),
@@ -514,11 +559,23 @@ def status():
             "database": _store.backend,
             "restore": dict(_restore),
             "canary": dict(_ctl.canary_state) if _ctl.canary_state else None,
+            "smoke": {"checks": _check_rows(_status_spec()), "last": _ctl.last_smoke},
             "traffic": ({"ok": _probe.ok, "failed": _probe.failed,
                          "last_error": _probe.last_error} if _probe else None),
             "history": jsonable_encoder(_store.history(12)),
             "releases": jsonable_encoder(_release_rows(8)),
             "events": jsonable_encoder(_store.recent_events(30))}
+
+
+def _status_spec() -> Spec:
+    """The spec the live replicas run (falls back to the next deploy's spec)."""
+    for pod in list(_ctl.pods):
+        if getattr(pod, "spec", None) is not None:
+            return pod.spec
+    try:
+        return _current_spec()[0]
+    except SpecError:
+        return default_spec()
 
 
 def _label(v) -> str:
