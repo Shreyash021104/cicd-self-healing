@@ -8,8 +8,9 @@ leadership meeting (see `meetings/`). Written and maintained by Claude for Shrey
 **Name:** shown as "Helm" in the README and dashboard; the repo is `cicd-self-healing`.
 Renaming is an open decision for Shreyash (see Open decisions).
 
-**Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, a smoke
-test on your critical path, canary releases judged on real error rates, automatic rollback,
+**Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, smoke
+checks that test real user actions (method, body, JSON fields, text, time) and explain
+failures, canary releases judged on real error rates, automatic rollback,
 one-command rollback to any recent release, a canary gate on errors and p95 latency,
 self-healing, Prometheus metrics, and a GitHub Action that deploys
 on every push, with a dashboard that shows the number of failed requests (it should be 0).
@@ -25,10 +26,11 @@ server, and students who want to understand how rolling deploys actually work.
 | Product | What it does | How we differ |
 |---|---|---|
 | [kamal-proxy](https://github.com/basecamp/kamal-proxy) (MIT) | "a tiny HTTP proxy, designed to make it easy to coordinate zero-downtime deployments"; health checks `GET /up` once per second, routes new traffic once healthy, waits for the old instance to drain | Needs Docker and Kamal; health check only. We add a smoke test on business paths, auto-rollback, runtime self-healing, and run plain processes. |
-| [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting. |
+| [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) | Heroku-style PaaS; by default waits 10 s per container before switching; app.json healthchecks with `content` (text search), `httpHeaders`, `timeout`; old containers retire after a 60 s grace period | Full PaaS with Docker and buildpacks. We are much smaller and readable in one sitting; our checks also send a method and body and compare JSON fields. |
 | [Kamal](https://kamal-deploy.org/docs/commands/rollback) rollback | `kamal rollback VERSION` restarts an old container still on the host, "Nothing needs to be downloaded"; old containers "pruned after 3 days" | Same idea without Docker: a copy of the app folder per release, kept by count (`keep`, default 5), started through readiness and smoke test. |
 | [Argo Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis) | Kubernetes progressive delivery; a failed analysis "causes the Rollout to abort, setting the canary weight back to zero" | Needs a cluster and a metrics provider. We do the same gate on one box with counters from our own proxy. |
 | [Flagger](https://fluxcd.io/flagger/usage/metrics) | Kubernetes canaries with two builtin checks, "HTTP request success rate and duration" (P99 in ms, example max 500) | Needs a cluster, a mesh or ingress and Prometheus. We judge errors and p95 (relative to stable, or an absolute ceiling) from our own proxy's histograms, no Prometheus needed. |
+| [Coolify](https://coolify.io/docs/applications/configuration/health-checks) health checks | HTTP check with method (`GET`, `HEAD`, `POST`, `OPTIONS`), "Expected code" and "Expected response text" | No request headers or JSON field checks in its docs. We add headers with env secrets, a body, exact JSON fields, a time limit and named failure reasons. |
 | [dokku/github-action](https://github.com/dokku/github-action) | Deploys from GitHub Actions by git push over SSH; requires `ssh_private_key` "that has push access to the Dokku instance" | Our Action uploads the folder over HTTPS with an API token; no SSH key on the runner, job fails if the release rolled back, summary shows the event log. |
 | [Helm](https://www.cncf.io/announcements/2020/04/30/cloud-native-computing-foundation-announces-helm-graduation/) + Kubernetes | Package manager and rollouts on a cluster | Requires a cluster. Also the source of our naming conflict. |
 
@@ -49,37 +51,38 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 
 ## Executive status
 
-| Seat | Status (2026-12-16 22:10) | Top risk |
+| Seat | Status (2026-12-17 14:10) | Top risk |
 |---|---|---|
-| CEO | Canary now checks errors and latency, like Flagger's two builtins | No users yet; name conflict |
-| CPO | Dashboard shows p95 for both groups and the limit; "Deploy slow build" demo | Smoke checks still look at status codes only |
-| CTO | 136 tests on SQLite and Postgres; latency gate tested with real processes | p95 is a bucket estimate (error up to one bucket width) |
-| CISO | `/metrics` read-only like `/api/status`, labels escaped, documented | Private vulnerability reporting still off |
-| COO | No new services, no new dependencies | `@main` moves: no tagged release to pin |
-| CMO | `/metrics` works with existing Prometheus/Grafana; README has measured latency numbers | Launch blocked on name and release |
-| CFO | Retired replicas' counters are dropped, memory stays flat | Big app folders times `keep` on a small VPS disk |
-| GC | No new dependencies, no code copied | "Helm" is a CNCF project name in the same field |
+| CEO | Smoke checks now test real user actions; every gate explains itself | No users yet; name conflict |
+| CPO | Failures name check, replica and value; `smoke --url` CLI; dashboard panel | No per-deploy detail page yet |
+| CTO | 159 tests on SQLite and Postgres; unknown check keys rejected | Orphaned canary replicas after a crash not yet investigated |
+| CISO | Check headers read `${VAR}` from env, never logged; `/api/smoke` needs the token | Private vulnerability reporting still off |
+| COO | CODE_OF_CONDUCT added; no new dependencies | `@main` moves: no tagged release to pin |
+| CMO | Comparison now includes Dokku and Coolify checks, quoted from docs | Launch blocked on name and release |
+| CFO | A check costs about 11 to 20 ms per replica (measured locally) | POST checks create records per replica per attempt |
+| GC | No new dependencies; Code of Conduct written for this project | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] Smoke checks on response body (JSON field or text match), not only status. (CPO) Next.
-2. [ ] Per-deploy detail page: events, traffic numbers, canary p95 and the spec diff against the previous release. (CPO)
+1. [ ] Reproduce and fix canary replicas left by a deployer that died mid-canary. (CTO) Next if reproduced.
+2. [ ] Per-deploy detail page: events, traffic numbers, smoke results, canary p95 and the spec diff against the previous release. (CPO)
 3. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
 4. [ ] Grafana dashboard JSON for `/metrics` with deploy annotations. (CMO/CTO)
 5. [ ] Per-path latency rules in the canary (for example only `/api/*`). (CTO)
-6. [ ] Clean up canary replicas left by a deployer that died mid-canary. (CTO)
-7. [ ] Contributor kit: CODE_OF_CONDUCT and 3-5 good first issues (templates done). (COO/CMO)
+6. [ ] Smoke checks that read a value from one answer and use it in the next (create, then fetch). (CPO)
+7. [ ] Contributor kit: 3-5 good first issues (templates and CODE_OF_CONDUCT done). (COO/CMO)
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
 10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
-11. [x] Canary latency gate (p95 vs stable, slack floor, optional ceiling) + Prometheus `/metrics` + slow-build demo. (CTO/CPO/CMO) 2026-12-16 22:10
-12. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
-13. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
-14. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
-15. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-16. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-17. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-18. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+11. [x] Smoke checks that test real user actions: method, headers with env secrets, body, JSON fields, text, time limit, named failures; `smoke --url` CLI; dashboard panel; wrong-answer demo; CODE_OF_CONDUCT. (CPO/CISO/CTO/COO) 2026-12-17 14:10
+12. [x] Canary latency gate (p95 vs stable, slack floor, optional ceiling) + Prometheus `/metrics` + slow-build demo. (CTO/CPO/CMO) 2026-12-16 22:10
+13. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
+14. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
+15. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+16. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+17. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+18. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+19. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -90,7 +93,7 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 - [x] README as landing page: pitch, real demo (GIF + dashboard screenshot from real runs), usage, comparison with sources [CPO/CMO]
 - [x] SECURITY.md, Dependabot, least-privilege CI tokens, no secrets, known vulns fixed [CISO]
 - [x] Branch protection on main: CI checks only, no required reviews [CISO/COO]
-- [ ] CONTRIBUTING.md (done), CODE_OF_CONDUCT.md, issue and PR templates (done), 3-5 good first issues [COO/CMO]
+- [ ] CONTRIBUTING.md, CODE_OF_CONDUCT.md, issue and PR templates (all done), 3-5 good first issues (drafted in PR, not opened) [COO/CMO]
 - [ ] Semver tagged GitHub release with CHANGELOG.md (CHANGELOG done) [COO]
 - [x] Package or container publishing workflow with exact steps for Shreyash (GHCR image of the deployer, tested before push; Shreyash: set package visibility to public) [COO]
 - [x] Cost and business model section with measured numbers [CFO]
@@ -110,7 +113,9 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
    in the package's settings so `docker pull` works without a login.
 4. **First release and launch timing.** LAUNCH.md has drafts to rewrite in your own words.
    Tagging v1.1.0 also lets users pin the GitHub Action (`@v1.1.0`) instead of `@main`.
-5. **GitHub Marketplace listing for the action** (optional). `action.yml` has the name,
+5. **Good first issues.** Drafts are in the 2026-12-17 PR description. Open them yourself,
+   or tell Claude it may open them in this repo.
+6. **GitHub Marketplace listing for the action** (optional). `action.yml` has the name,
    description and branding the Marketplace needs; publishing is done from a release and
    requires your account to accept the Marketplace agreement.
 
@@ -138,6 +143,10 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 - GitHub workflow commands, job summary via `GITHUB_STEP_SUMMARY`, outputs via `GITHUB_OUTPUT`: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands (stored copy 2026-11-01, read 2026-12-16; the 1 MiB per-step summary limit was not verified against the page text)
 - Flagger metrics docs, builtin checks "HTTP request success rate and duration", duration is "maximum req duration P99" in "milliseconds", example `thresholdRange: max: 500`: https://fluxcd.io/flagger/usage/metrics (read 2026-12-16)
 - Prometheus histograms and summaries, `histogram_quantile()` "applies linear interpolation"; "Error is limited in the dimension of observed values by the width of the relevant bucket": https://next.prometheus.io/docs/practices/histograms/ (mirror of the Prometheus docs, read 2026-12-16; the page predates native histograms)
+- Dokku app.json healthchecks, `content`: "Content to search in http path check output"; keys include `httpHeaders`, `timeout`, `attempts`; no method, body or JSON fields listed: https://dokku.com/docs/appendices/file-formats/app-json/ (read 2026-12-17)
+- Coolify health checks, method "`GET`, `HEAD`, `POST`, or `OPTIONS`", "Expected code", "When **Expected response text** is set, the response body must also contain that text"; no request headers or JSON matching mentioned: https://coolify.io/docs/applications/configuration/health-checks (stored copy, read 2026-12-17)
+- Kubernetes probes, httpGet success is a code from 200 to 399; body checking not described: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/ (read 2026-12-17 via a summary of a truncated page, not verified verbatim)
+- Contributor Covenant (linked from CODE_OF_CONDUCT.md, not copied): https://www.contributor-covenant.org/
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
 ## Decision Log
@@ -167,3 +176,8 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
   that is 300 ms slower with zero errors passed every check. Shipped a canary p95 gate
   (on by default, relative to stable with a 25 ms floor) plus Prometheus `/metrics`.
   COO wanted a tagged release (Shreyash's call); CTO moved to default-on after debate.
+- **2026-12-17 14:10** Seventh meeting ([minutes](meetings/2026-12-17-1410.md)). A build
+  answering HTTP 200 with the wrong JSON passed the status-only smoke test. Shipped smoke
+  checks with method, env-secret headers, body, JSON fields, text and time limits, named
+  failure reasons, `smoke --url` and a dashboard panel. CTO wanted orphaned-canary cleanup;
+  it is next once reproduced.
