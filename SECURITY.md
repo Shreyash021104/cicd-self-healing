@@ -40,9 +40,19 @@ commit, steps to reproduce, and the impact you observed.
   recorded port, so a pid reused by an unrelated process is never signalled.
 - Read-only endpoints (`/api/status`, `/api/releases`, `/api/deploys/{id}` and the
   Prometheus `/metrics`) need no token. They show version labels, replica ports and
-  request, error and latency counts, never code, specs or environment variables. If that
+  request, error and latency counts, never code or environment variables. `/api/status`
+  also lists each smoke check's name, method, path and expected values (never its
+  headers or body), so do not put secrets in check names, paths or `expect_*` values. If that
   is too much for your network, keep the control API on `127.0.0.1` (the default) and
   let Prometheus scrape it locally, or put it behind an authenticating reverse proxy.
+- **Smoke checks** can carry credentials in headers. Write them as `${NAME}` so the value
+  comes from the deployer's environment instead of `deploy.yaml` (and the release copy
+  of it). Header values and request bodies are never written to events, logs, the
+  deploy note or API answers; a missing variable fails the check rather than sending
+  an empty token. `POST /api/smoke` ("run checks on live replicas now") needs the API
+  token when one is set, because a check may send a POST that changes data. Checks
+  only ever call `127.0.0.1` replicas from the deployer, or the URL you pass to
+  `python -m app smoke --url`.
 - The traffic proxy forwards to replicas on `127.0.0.1` only. It caps request
   bodies at 10 MB and strips hop-by-hop headers. Put TLS in front of it (a
   reverse proxy such as Caddy or nginx) for internet traffic.
