@@ -7,6 +7,21 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Smoke checks that test what users do**: each check in `smoke:` can now set `method`,
+  `headers` (with `${VAR}` read from the deployer's environment, never logged), `body`
+  (a mapping or list is sent as JSON), `expect_json` (dotted paths such as `items.0.id`
+  with exact values), `expect_text`, `max_ms`, `timeout` and a `name`. A failed check
+  rolls the deploy back and the event log, deploy note, dashboard and GitHub job summary
+  say which check failed on which replica and why, for example
+  `JSON status: expected "ok", got "error" (HTTP 201, 12 ms)`.
+- `python -m app smoke [deploy.yaml] --url URL [--json]`: run a spec's health and smoke
+  checks against any running copy of the app with the same rules a deploy uses; exits 1
+  if one fails.
+- Dashboard **Smoke checks** panel (what each check expects, the last result, and "Run
+  checks on live replicas now"), backed by `POST /api/smoke` (token required) and a new
+  `smoke` section in `/api/status`. New "Deploy wrong-answer build" demo: HTTP 200 with
+  the wrong JSON, which a status-only check ships and the sample's JSON check rolls back.
+- `CODE_OF_CONDUCT.md`.
 - **Canary latency gate**: the traffic proxy now times every answer into a per-replica
   histogram, and a canary fails if its p95 is more than `max_p95_increase` (default 0.5,
   so 50%) slower than stable's, ignoring gaps under `latency_slack_ms` (25), or above an
@@ -53,6 +68,12 @@ All notable changes to this project are documented here. The format follows
   comma-joined line, which broke cookies. They are now forwarded separately.
 
 ### Changed
+- Unknown keys in a `health` or `smoke` check are now an error instead of being ignored,
+  so a typo such as `expect_stauts` is reported by `validate` and at deploy time.
+- The built-in sample's smoke check now also expects `"result": "ok"` from `/work`.
+- The dashboard's traffic trickle uses the first GET smoke check without headers (or the
+  health path), so it never replays a POST check.
+- Health checks wait up to 1 s as before; smoke checks wait up to `timeout` (default 2 s).
 - Canary releases that already have a `canary:` section are now also judged on latency
   (on by default). Set `max_p95_increase: null` to keep the old errors-only behaviour.
 - `python -m app deploy` waits up to 600 s by default (was 120 s), to cover canaries.

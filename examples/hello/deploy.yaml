@@ -9,9 +9,15 @@ env:
   GREETING: hello
 health:
   path: /health          # readiness + liveness probe
-smoke:
-  - path: /              # the critical path; must answer 200 before traffic switches
+smoke:                   # the critical path; must pass before traffic switches
+  - path: /
+    name: say hello
     expect_status: 200
+    expect_text: "from"  # the body must contain this text (try GREETING: boom)
+    # More options: method, headers ("Bearer ${SMOKE_TOKEN}" reads the deployer's env),
+    # body, expect_json: {message: "hello from v1"}, max_ms, timeout. See README.
+# Try the checks against a running copy first:
+#   python -m app smoke examples/hello/deploy.yaml --url http://127.0.0.1:8098
 # Every deploy copies this folder into RELEASES_DIR and runs from the copy, so
 # `python -m app rollback` can start any of the last `keep` releases again exactly.
 # release:

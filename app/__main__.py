@@ -8,6 +8,7 @@
     python -m app releases                   # successful releases you can go back to
     python -m app rollback [--to V | --id N] # start an earlier release again, exactly
     python -m app validate deploy.yaml       # check a spec file without deploying
+    python -m app smoke deploy.yaml --url U  # run its smoke checks against a running app
     python -m app migrate                    # create schema
 
 Storage: SQLite at .data/deploy.db by default (no setup). Set DATABASE_URL to a
@@ -160,11 +161,44 @@ def _validate(path: str) -> int:
         print(f"invalid: {e}", file=sys.stderr)
         return 1
     print(f"ok: {spec.name}, {spec.replicas} replicas, command {spec.argv(0)[0]!r}, "
-          f"health {spec.health.path}, smoke {[p.path for p in spec.smoke_probes()]}"
+          f"health {spec.health.path}, smoke {[p.label() for p in spec.smoke_probes()]}"
           + (f", canary {spec.canary.describe()}" if spec.canary else "")
           + (f", each release copies {spec.cwd} (keep {spec.release.keep})"
              if spec.release.snapshot else ", no release snapshots"))
     return 0
+
+
+def _smoke(args) -> int:
+    """Run a spec's health and smoke checks against any running copy of the app (your
+    laptop, staging, production) with the exact rules a deploy uses. Lets you test
+    new checks before a deploy depends on them."""
+    from .checks import describe, run_check
+    from .spec import SpecError, default_spec, load_spec
+    try:
+        spec = load_spec(args.spec) if args.spec else default_spec()
+    except SpecError as e:
+        print(f"invalid: {e}", file=sys.stderr)
+        return 2
+    url = args.url.rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        print("--url must start with http:// or https://", file=sys.stderr)
+        return 2
+    probes = [("health", spec.health)] + [("smoke", p) for p in spec.smoke_probes()]
+    results = [(kind, p, run_check(p, url)) for kind, p in probes]
+    if args.json:
+        print(json.dumps({"url": url, "ok": all(r.ok for _, _, r in results),
+                          "results": [{"kind": k, "expects": describe(p), **r.to_dict()}
+                                      for k, p, r in results]}, indent=2))
+    else:
+        print(f"checking {url} with {args.spec or 'the built-in sample spec'}")
+        for kind, p, r in results:
+            mark = "PASS" if r.ok else "FAIL"
+            took = f"{r.ms:.0f} ms" if r.ms is not None else "-"
+            print(f"  {mark}  {kind:<6} {r.check:<32} {took:>8}   {describe(p) if r.ok else r.reason}")
+    failed = sum(not r.ok for _, _, r in results)
+    if not args.json:
+        print(f"{len(results) - failed} passed, {failed} failed")
+    return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -204,6 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--timeout", type=float, default=600)
     v = sub.add_parser("validate", help="check a deploy.yaml without deploying")
     v.add_argument("spec")
+    s = sub.add_parser("smoke", help="run a spec's health and smoke checks against a running app")
+    s.add_argument("spec", nargs="?", help="deploy.yaml (default: the built-in sample's checks)")
+    s.add_argument("--url", required=True, help="base URL of the running app, e.g. http://localhost:8080")
+    s.add_argument("--json", action="store_true", help="print the results as JSON")
     sub.add_parser("migrate", help="create the database schema")
     args = ap.parse_args(argv)
 
@@ -222,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         return _rollback(args)
     if args.cmd == "validate":
         return _validate(args.spec)
+    if args.cmd == "smoke":
+        return _smoke(args)
     from .config import cfg
     from .db import open_store
     store = open_store(cfg.database_url)

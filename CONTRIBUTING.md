@@ -33,4 +33,6 @@ be testable the same way, without spinning up real subprocesses.
 - Preserve the safety invariant: **never retire old replicas until the new set has passed both
   readiness and the smoke test.** That's what makes rollback zero-downtime.
 
+Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 By contributing, you agree that your contributions will be licensed under the MIT License.

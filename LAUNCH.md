@@ -26,6 +26,12 @@ actually run; the numbers are from `tests/test_zero_downtime.py` and the README.
   .tar.gz over HTTPS with a token, no SSH key on the runner, no pip install. A good upload
   of examples/hello took 0.8 s; a broken one was rolled back by the smoke test in 1.7 s
   and failed the step, while the proxy kept answering 200. CI runs the real action.
+- Smoke checks that look at the answer, not only the status (new 2026-12-17): method,
+  headers with `${VAR}` secrets from the deployer's env, body, exact JSON fields, text and
+  a time limit. A demo build answering HTTP 200 with `"result": "error"` passed the old
+  status-only check; the JSON check rolled it back in 2.7 s with 10 of 10 proxy requests
+  ok. Failures name the check and the value: `JSON result: expected "ok", got "error"`.
+  `python -m app smoke deploy.yaml --url ...` runs the same checks against any running app.
 - Control: a naive stop-then-start deploy in the same harness failed 392 of 665 requests.
 - Canary releases (new 2026-12-14): sticky per-user split (cookie bucket 0 to 99), steps
   like 10% then 50%, rollback when the canary's error rate is more than 5 points above

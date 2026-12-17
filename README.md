@@ -42,8 +42,8 @@ command: ["{python}", "app.py"]   # {port} and $PORT = this replica's port
 replicas: 2
 env: {GREETING: hello}
 health: {path: /health}           # readiness + liveness probe
-smoke:
-  - {path: /, expect_status: 200} # critical path, checked before traffic switches
+smoke:                            # critical path, checked before traffic switches
+  - {path: /, expect_text: "from"}  # status, JSON fields, text, method, body: see Smoke checks
 ```
 
 ```bash
@@ -55,7 +55,8 @@ curl -i localhost:8098/            # x-served-by: <version>
 Change your code or `deploy.yaml` and run `deploy` again. The spec is re-read on every
 deploy. If the new version fails readiness or the smoke test, the command exits `1`, the
 old version keeps serving, and nothing changed for users. Check a spec without deploying:
-`python -m app validate deploy.yaml`.
+`python -m app validate deploy.yaml`, and run its checks against a running app with
+`python -m app smoke deploy.yaml --url http://localhost:8080`.
 
 Every deploy runs from its own copy of your app folder, so going back is one command:
 
@@ -64,6 +65,63 @@ python -m app releases                 # successful releases, which one is servi
 python -m app rollback                 # back to the release before the current one
 python -m app rollback --to 3f2c1ab    # or a specific version (or --id N)
 ```
+
+## Smoke checks that test what your users do
+
+A 200 is not proof that a release works. A build can answer every request with HTTP 200
+and the wrong result (an empty price list, `{"result": "error"}`, a maintenance page). Smoke
+checks can send any method, headers and body, and check the answer's status, JSON fields,
+text and time. Every new replica must pass all of them before it gets a single user.
+
+```yaml
+smoke:
+  - path: /api/products
+    expect_json: {count: 3, items.0.sku: "t1"}     # dotted paths, exact values
+    max_ms: 500                                    # fail if the answer takes longer
+  - path: /api/orders
+    name: place a test order                       # label for logs and the dashboard
+    method: POST
+    headers: {Authorization: "Bearer ${SMOKE_TOKEN}"}  # read from the deployer's env
+    body: {sku: "t1", qty: 1, test: true}          # a mapping is sent as JSON
+    expect_status: 201
+    expect_json: {status: "ok"}
+  - {path: /, expect_text: "Welcome"}              # the body must contain this text
+```
+
+When a check fails, the deploy rolls back and says exactly why, in the CLI result, the
+dashboard, the event log and the GitHub job summary:
+
+```
+smoke check FAILED on replica 1: place a test order: JSON status: expected "ok", got "error" (HTTP 201, 12 ms)
+```
+
+Try your checks against any running copy of the app (your laptop, staging, production)
+before a deploy depends on them. Same rules, exit code `1` if any check fails:
+
+```bash
+$ python -m app smoke examples/hello/deploy.yaml --url http://127.0.0.1:8098
+checking http://127.0.0.1:8098 with examples/hello/deploy.yaml
+  PASS  health GET /health                         73 ms   HTTP 200
+  PASS  smoke  say hello                           22 ms   HTTP 200, body contains "from"
+2 passed, 0 failed
+```
+
+On the dashboard, the **Smoke checks** panel lists what each check expects, the last
+result, and a **Run checks on live replicas now** button (needs the API token, because
+checks may send POSTs). The **Deploy wrong-answer build** demo answers `/work` with HTTP
+200 and `"result": "error"`: the old status-only check would have shipped it to everyone;
+the sample's `expect_json` check rolls it back in about 3 seconds with 0 failed user
+requests (measured locally, 10 of 10 proxy requests ok during the deploy).
+
+![Smoke checks panel after a wrong-answer build was rolled back](docs/smoke-checks.png)
+
+Notes: header values and request bodies are never written to logs or events. A missing
+`${VAR}` fails the check with a clear message instead of sending an empty token. Only
+JSON values with exact equality are supported (quote YAML strings like `"yes"` or
+`"on"`, or YAML reads them as booleans). Unknown keys in a check are an error, so a typo
+like `expect_stauts` no longer passes silently. Smoke checks run against each replica
+directly, not through the proxy, so a POST check creates one record per replica per
+attempt: point it at a test account or an idempotent endpoint.
 
 ## Zero downtime, measured
 
@@ -319,6 +377,7 @@ regression test).
 |---|---|---|---|
 | Runs | local processes, no Docker needed | Docker containers via Kamal | Docker containers, Heroku-style git push |
 | Switch traffic when | all new replicas pass readiness **and** a smoke test on your critical paths | new instance answers its health check (`GET /up` by default) | checks pass; by default it waits 10 s per container |
+| What a check can test | any method, headers (secrets from env), body; status, exact JSON fields, text, max time; failures name the check and the value | the health path's answer | `content` ("Content to search in http path check output"), `httpHeaders`, `timeout` ([app.json docs](https://dokku.com/docs/appendices/file-formats/app-json/)); no method, body or JSON field fields listed |
 | Failed release | automatic rollback, old replicas never stopped | deploy exits non-zero, no switch | traffic moves only after checks pass |
 | Canary release | % steps with a sticky per-user split, automatic rollback on error rate vs stable | percentage or allowlist "rollout" split by a `kamal-rollout` cookie; you observe and adjust it yourself (per a [third-party summary of its code](https://www.greptile.com/grepository/basecamp/kamal-proxy/docs/traffic-controls), not verified against upstream docs) | not covered in its zero-downtime docs |
 | Canary latency gate | p95 vs stable (relative, with a noise floor) and an optional absolute ceiling, from the proxy's own histograms | not covered in its README | not covered in its zero-downtime docs |
@@ -382,7 +441,11 @@ downtime-free because the good version was never taken offline. (This is why rea
 the old ReplicaSet around during a rollout.)
 
 ### 2. Readiness gates traffic; the smoke test gates the *business path*
-A replica passing its readiness probe means "it's up," not "it works." The controller models both
+A replica passing its readiness probe means "it's up," not "it works." (Kubernetes `httpGet`
+probes count any status from 200 to 399 as success and do not describe checking the body;
+[docs](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/).)
+And "it answers 200" does not mean "it gives the right answer", which is why smoke checks
+can assert JSON fields and text, not just status codes. The controller models both
 failure modes: `BROKEN_HEALTH` (readiness never opens → rollout aborts early) and `BROKEN_WORK`
 (healthy but `/work` 500s → the **smoke test** catches it post-deploy and rolls back). The demo
 uses the second — a build that passes CI and looks healthy but is broken — because that's the
@@ -414,7 +477,9 @@ DATABASE_URL=postgres://localhost/deploydb python scripts/migrate.py && python -
 
 Tests cover: a **successful rollout**; a **readiness failure** rolling back while the previous
 version keeps serving untouched (zero downtime); a **smoke-test failure** rolling back a
-healthy-but-broken build; a good **rolling upgrade** switching versions and retiring old replicas;
+healthy-but-broken build; **smoke check rules** (methods, bodies, `${VAR}` headers that never
+leak into logs, JSON paths, text, time limits, a wrong-answer build that a status-only check
+passes and a JSON check rolls back, the `smoke` CLI and the dashboard API); a good **rolling upgrade** switching versions and retiring old replicas;
 an **initial deploy failure** leaving nothing running; **self-healing** restarting a crashed
 replica back to full health; that history/events are recorded; the **proxy** (round robin,
 failover, 502/503/413, header forwarding); **spec** validation; **API** auth and input

@@ -4,7 +4,8 @@ fast, deterministic FakePods and run for real with SpecPods (subprocesses).
 
   ready() - readiness probe (the spec's health path): may the pod take traffic?
   alive() - liveness probe: is the process still up and healthy?
-  smoke() - critical-path checks (the spec's smoke paths): does the business path work?
+  smoke() - critical-path checks (the spec's smoke checks): does the business path work?
+  smoke_failures() - the same checks, as one line per failed check ("" means passed)
   port    - where the traffic proxy sends requests for this pod
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ class Pod(Protocol):
     def ready(self) -> bool: ...
     def alive(self) -> bool: ...
     def smoke(self) -> bool: ...
+    def smoke_failures(self) -> list[str]: ...
     def stop(self) -> None: ...
 
 
@@ -51,24 +53,21 @@ class SpecPod:
     def pid(self) -> int:
         return self.proc.pid
 
-    def _status(self, path: str) -> int:
-        import httpx
-        try:
-            return httpx.get(f"http://127.0.0.1:{self.port}{path}", timeout=1).status_code
-        except Exception:  # noqa: BLE001
-            return 0
-
     def ready(self) -> bool:
         if self.proc.poll() is not None:
             return False
-        h = self.spec.health
-        return self._status(h.path) == h.expect_status
+        return _check(self.port, self.spec.health, timeout=1).ok
 
     def alive(self) -> bool:
         return self.ready()
 
+    def smoke_failures(self) -> list[str]:
+        if self.proc.poll() is not None:
+            return [f"process exited with code {self.proc.returncode}"]
+        return _smoke_failures(self.port, self.spec)
+
     def smoke(self) -> bool:
-        return all(self._status(p.path) == p.expect_status for p in self.spec.smoke_probes())
+        return not self.smoke_failures()
 
     def stop(self) -> None:
         if self.proc.poll() is not None:
@@ -86,12 +85,19 @@ class SpecPod:
         self.proc.wait(timeout=5)
 
 
-def _http_status(port: int, path: str) -> int:
-    import httpx
-    try:
-        return httpx.get(f"http://127.0.0.1:{port}{path}", timeout=1).status_code
-    except Exception:  # noqa: BLE001
-        return 0
+def _check(port: int, probe, timeout: float | None = None):
+    from .checks import run_check
+    return run_check(probe, f"http://127.0.0.1:{port}", timeout=timeout)
+
+
+def _smoke_failures(port: int, spec: Spec) -> list[str]:
+    """Run every smoke check against one replica; one "label: reason" line per failure."""
+    out = []
+    for probe in spec.smoke_probes():
+        r = _check(port, probe)
+        if not r.ok:
+            out.append(f"{r.check}: {r.reason}")
+    return out
 
 
 def _pid_alive(pid: int) -> bool:
@@ -138,15 +144,16 @@ class AdoptedPod:
         return _pid_alive(self.pid) and _cmdline(self.pid) == self.argv
 
     def ready(self) -> bool:
-        h = self.spec.health
-        return self._ours() and _http_status(self.port, h.path) == h.expect_status
+        return self._ours() and _check(self.port, self.spec.health, timeout=1).ok
 
     def alive(self) -> bool:
         return self.ready()
 
+    def smoke_failures(self) -> list[str]:
+        return _smoke_failures(self.port, self.spec)
+
     def smoke(self) -> bool:
-        return all(_http_status(self.port, p.path) == p.expect_status
-                   for p in self.spec.smoke_probes())
+        return not self.smoke_failures()
 
     def _signal(self, sig) -> None:
         if self._ours():
@@ -212,6 +219,9 @@ class FakePod:
 
     def smoke(self) -> bool:
         return self._alive and self._work
+
+    def smoke_failures(self) -> list[str]:
+        return [] if self.smoke() else ["GET /work: expected HTTP 200, got 500 (fake replica)"]
 
     def stop(self) -> None:
         self._alive = False
