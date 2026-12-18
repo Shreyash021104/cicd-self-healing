@@ -64,6 +64,7 @@ Every deploy runs from its own copy of your app folder, so going back is one com
 python -m app releases                 # successful releases, which one is serving
 python -m app rollback                 # back to the release before the current one
 python -m app rollback --to 3f2c1ab    # or a specific version (or --id N)
+python -m app report 7                 # deploy #7: what changed, every step, the result
 ```
 
 ## Smoke checks that test what your users do
@@ -371,6 +372,50 @@ regression test).
 
 <p align="center"><img src="docs/restart.png" alt="Dashboard after the deployer was killed with kill -9 and restarted: it adopted 3 running replicas of v2 with no restart" width="85%" /></p>
 
+### A crash in the middle of a deploy leaves nothing behind
+
+Replicas run in their own session so they outlive the deployer, which is what makes
+adoption possible. It also had a cost, reproduced on 2026-12-18 with `examples/hello`:
+deploy `v1`, start a canary of `v2`, `kill -9` the deployer, start it again. It adopted
+`v1` correctly, but the `v2` canary processes **kept running forever** (about 19 MB each
+for this tiny app), on no route, invisible to the dashboard. The same happened to
+replicas of any rollout the crash cut off.
+
+Now every replica is recorded the moment it starts, before its first readiness probe, and
+removed once it is switched in or stopped. On the next start, rows still on record belong
+to the cut-off deploy: the deployer stops those processes, but only after proving they are
+its own (the pid runs the exact command we started, with `PORT` set to the recorded port,
+and is not serving), and writes what it did on that deploy's timeline:
+
+```
+control plane restarted during this deploy of v2: stopped 3 leftover replica(s)
+(port 9712, 9713, 9714); users stay on the last good version
+```
+
+Same run after the change: 5 app processes before the kill, 2 after the restart (the
+adopted `v1` replicas), and `/api/status` reports `"restore": {"action": "adopted",
+"cleaned": 3}`. A Python exception halfway through a rollout now also stops the replicas
+that rollout started. `tests/test_crash_safety.py` runs the exact repro with a real
+deployer process killed with SIGKILL.
+
+## Deploy report: what changed, what happened, how long it took
+
+Click any deploy in the dashboard's history (or open `/#deploy=N`, or run
+`python -m app report N`) to see one page with:
+
+- **What changed since the release it replaced**: config fields from the stored spec
+  (`replicas: 2 -> 3`, a new smoke check, a changed command) and code files added,
+  removed and changed, compared file by file between the two release copies.
+- **Every step with its time since the start**: readiness per replica, smoke results,
+  canary steps and numbers, traffic during the deploy, and why it rolled back.
+- **The result** and how long the whole deploy took.
+
+Values that may be secret are never shown, only that they changed: everything under
+`env`, check `headers` and check `body`. The same report is `GET /api/deploys/{id}`
+(the GitHub Action already reads its `deploy` and `events` fields).
+
+<p align="center"><img src="docs/deploy-report.png" alt="Deploy report for an interrupted canary of v2: what changed since v1 (env.GREETING changed with its value hidden, replicas 2 to 3, app.py and deploy.yaml changed) and the timeline ending in 3 leftover replicas stopped" width="70%" /></p>
+
 ## How it compares
 
 | | This project | [kamal-proxy](https://github.com/basecamp/kamal-proxy) | [Dokku](https://dokku.com/docs/deployment/zero-downtime-deploys) |
@@ -385,7 +430,8 @@ regression test).
 | Deployer restarts | adopts running replicas, or redeploys the last good version | `kamal proxy reboot` "is going to cause a small outage on each server" ([docs](https://kamal-deploy.org/docs/commands/proxy/)) | not covered in its zero-downtime docs |
 | Roll back to an earlier version | `rollback` starts any of the last `keep` releases from its own copy, through readiness and smoke test | `kamal rollback VERSION` restarts an old container still on the host; old containers are pruned after 3 days by default ([docs](https://kamal-deploy.org/docs/commands/rollback)) | not covered in its zero-downtime docs |
 | Deploy from GitHub Actions | `uses: Shreyash021104/cicd-self-healing@main` uploads the code over HTTPS with a token; job fails on rollback | not checked | [`dokku/github-action`](https://github.com/dokku/github-action) does a git push over SSH; needs `ssh_private_key` "that has push access to the Dokku instance" |
-| Audit trail + dashboard | SQLite (default) or Postgres history, live timeline | CLI | CLI |
+| Deployer crash mid-deploy | replicas of the cut-off deploy are stopped on the next start, after proving they are ours, and the stop is logged on that deploy | not checked | not checked |
+| Audit trail + dashboard | SQLite (default) or Postgres history, live timeline, per-deploy report with config and file changes | CLI | CLI |
 
 Kamal and Dokku are mature and production-proven; this project is small and single-host.
 Its niche is learning and small apps: you can read the whole rollout state machine in one

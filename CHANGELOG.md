@@ -6,7 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Replicas left running after a deployer crash mid-deploy.** Replicas of a rollout or
+  canary that a `kill -9` (or a crash) cut off kept running forever, untracked. Every
+  replica is now recorded in a new `started_replicas` table when it starts; on the next
+  start the deployer stops the leftovers (only after checking pid, command and `PORT`)
+  and logs it on the cut-off deploy. `restore` in `/api/status` gains a `cleaned` count.
+  Old replicas draining after a switch, and self-healing replacements, are covered too.
+- An exception halfway through a rollout now stops the replicas that rollout started.
+
 ### Added
+- **Deploy report**: `GET /api/deploys/{id}` now also returns `previous` (the release it
+  replaced), `changes.spec` (field-level config changes; values under `env`, check
+  `headers` and `body` are hidden), `changes.files` (files added, removed and changed
+  between the two release copies), `duration_s` and a `timeline` with seconds since
+  start. Dashboard: click a deploy in the history (or open `/#deploy=N`). CLI:
+  `python -m app report N [--json]`.
 - **Smoke checks that test what users do**: each check in `smoke:` can now set `method`,
   `headers` (with `${VAR}` read from the deployer's environment, never logged), `body`
   (a mapping or list is sent as JSON), `expect_json` (dotted paths such as `items.0.id`

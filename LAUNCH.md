@@ -32,6 +32,13 @@ actually run; the numbers are from `tests/test_zero_downtime.py` and the README.
   status-only check; the JSON check rolled it back in 2.7 s with 10 of 10 proxy requests
   ok. Failures name the check and the value: `JSON result: expected "ok", got "error"`.
   `python -m app smoke deploy.yaml --url ...` runs the same checks against any running app.
+- Crash mid-deploy (fixed 2026-12-18): `kill -9` of the deployer during a canary used to
+  leave the canary processes running forever, untracked (about 19 MB each for the hello
+  app). Now the next start stops them after checking pid, command and PORT, and logs it on
+  that deploy. Repro run: 5 app processes before the kill, 2 after the restart.
+- Deploy report (new 2026-12-18): click a deploy to see config fields and code files that
+  changed since the release before it, plus every step with timings. Secret-looking values
+  (env, check headers and bodies) are shown only as "changed".
 - Control: a naive stop-then-start deploy in the same harness failed 392 of 665 requests.
 - Canary releases (new 2026-12-14): sticky per-user split (cookie bucket 0 to 99), steps
   like 10% then 50%, rollback when the canary's error rate is more than 5 points above
@@ -41,10 +48,10 @@ actually run; the numbers are from `tests/test_zero_downtime.py` and the README.
 - Deployer restart: adopts still-running replicas in 0.39 to 0.44 s, or redeploys the last
   good version in 1.38 to 1.87 s. Found and fixed a bug where a restarted deployer could
   report a new version while old code was serving.
-- 87 tests, run on SQLite and Postgres in CI. Python, MIT license. Control plane about
-  70 MB RSS.
-- Limits: single host only. The canary judges error rate, not latency. Adopting
-  processes after a restart needs Linux `/proc`.
+- 174 tests (2026-12-18), run on SQLite and Postgres in CI. Python, MIT license. Control
+  plane about 70 MB RSS.
+- Limits: single host only. Adopting processes after a restart, and stopping leftovers
+  from a crashed deploy, need Linux `/proc`.
 
 ## Angle (one honest line)
 
