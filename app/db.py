@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS live_replicas (
   pid        integer,
   argv       text NOT NULL DEFAULT '[]'
 );
+-- Every replica the controller starts, until it is switched in or stopped (added
+-- 2026-12-18). Rows still here at boot belong to a deploy a crash cut off.
+CREATE TABLE IF NOT EXISTS started_replicas (
+  port       integer PRIMARY KEY,
+  deploy_id  bigint,
+  version    text NOT NULL,
+  pid        integer,
+  argv       text NOT NULL DEFAULT '[]'
+);
 -- Release record (added 2026-12-15): the spec a deploy ran with and its code snapshot.
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS spec_json text;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS release_path text;
@@ -73,6 +82,13 @@ CREATE TABLE IF NOT EXISTS live_replicas (
   slot       INTEGER PRIMARY KEY,
   version    TEXT NOT NULL,
   port       INTEGER NOT NULL,
+  pid        INTEGER,
+  argv       TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS started_replicas (
+  port       INTEGER PRIMARY KEY,
+  deploy_id  INTEGER,
+  version    TEXT NOT NULL,
   pid        INTEGER,
   argv       TEXT NOT NULL DEFAULT '[]'
 );
@@ -158,9 +174,32 @@ class _BaseStore:
         rows = self._run("SELECT * FROM live_replicas ORDER BY slot", (), "all")
         return [{**r, "argv": json.loads(r["argv"] or "[]")} for r in rows]
 
+    # -- replicas started but not (yet) switched in --------------------------
+    def record_started(self, deploy_id: Optional[int], version: str, port: int,
+                       pid: Optional[int], argv: list[str]):
+        """Remember a replica the moment it is started, before it is ready. If the control
+        plane dies before the replica is switched in or stopped, the row survives and the
+        next boot stops the process instead of leaving it running forever."""
+        self._run("DELETE FROM started_replicas WHERE port=%s", (port,))
+        self._run("INSERT INTO started_replicas (port, deploy_id, version, pid, argv) "
+                  "VALUES (%s,%s,%s,%s,%s)", (port, deploy_id, version, pid, json.dumps(argv)))
+
+    def forget_started(self, ports: list[int]):
+        for port in ports:
+            self._run("DELETE FROM started_replicas WHERE port=%s", (port,))
+
+    def started(self) -> list[dict]:
+        rows = self._run("SELECT * FROM started_replicas ORDER BY port", (), "all")
+        return [{**r, "argv": json.loads(r["argv"] or "[]")} for r in rows]
+
+    def previous_release(self, deploy_id: int) -> Optional[dict]:
+        """The newest successful deploy before ``deploy_id``: what it replaced."""
+        return self._run("SELECT * FROM deployments WHERE status='deployed' AND id < %s "
+                         "ORDER BY id DESC LIMIT 1", (deploy_id,), "one")
+
     def reset(self):
         """Delete all data (tests and `python -m app reset`)."""
-        for table in ("live_replicas", "events", "deployments"):
+        for table in ("started_replicas", "live_replicas", "events", "deployments"):
             self._run(f"DELETE FROM {table}")
 
 
