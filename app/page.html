@@ -39,6 +39,14 @@
   .s-interrupted{color:var(--amber);background:rgba(245,166,35,.14);}
   .b-rb{background:#2a3446;color:var(--fg);padding:5px 10px;font-size:12px;margin:0;}
   .cur{color:var(--green);font-weight:700;font-size:11px;}
+  .clickable{cursor:pointer;} .clickable:hover td{background:#1a2130;}
+  #report{position:fixed;inset:0;background:rgba(5,7,12,.72);display:none;align-items:flex-start;justify-content:center;padding:32px 16px;overflow:auto;z-index:10;}
+  #report .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:20px;max-width:780px;width:100%;}
+  #report h3{margin:0 0 4px;font-size:18px;} #report h4{margin:18px 0 6px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;}
+  #report .close{float:right;background:#2a3446;color:var(--fg);}
+  .chg{font-family:ui-monospace,monospace;font-size:12.5px;padding:3px 0;} .chg .k{color:var(--blue);}
+  .f-added{color:var(--green);} .f-removed{color:var(--red);} .f-changed{color:var(--amber);}
+  .ev .at{color:var(--muted);font-family:ui-monospace,monospace;white-space:nowrap;min-width:64px;text-align:right;}
   .traffic{font-size:20px;font-weight:700;} .tok{color:var(--green);} .tfail{color:var(--red);margin-left:14px;}
 </style>
 </head>
@@ -106,7 +114,8 @@
       </div>
       <div class="panel">
         <h2>Deployment history</h2>
-        <table><thead><tr><th>Ver</th><th>How</th><th>Status</th><th>Note</th></tr></thead><tbody id="hist"></tbody></table>
+        <div class="sub" style="margin-bottom:8px">click a deploy for its report: what changed since the release before it, every step with timings, and the result.</div>
+        <table><thead><tr><th>#</th><th>Ver</th><th>How</th><th>Status</th><th>Note</th></tr></thead><tbody id="hist"></tbody></table>
       </div>
     </div>
     <div class="panel">
@@ -115,6 +124,17 @@
     </div>
   </div>
 </div>
+
+<div id="report"><div class="card">
+  <button class="close" id="rclose">Close</button>
+  <h3 id="rtitle">Deploy</h3>
+  <div class="sub" id="rsub"></div>
+  <div id="rnote" style="margin-top:8px"></div>
+  <h4 id="rchgtitle">What changed</h4>
+  <div id="rchg"></div>
+  <h4>Timeline</h4>
+  <div id="rtl"></div>
+</div></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -136,11 +156,13 @@ async function refresh() {
     redeployed: `after the last restart: redeployed ${r.version}`,
     failed: `restore after restart FAILED${r.version ? " for " + r.version : ""}: ${r.note || ""}`,
   }[r.action];
-  $("restore").textContent = (rmsg ? rmsg + " · " : "") + `history stored in ${s.database || "?"}`;
+  const cleaned = r.cleaned ? ` · stopped ${r.cleaned} leftover replica(s) from a deploy the restart cut off` : "";
+  $("restore").textContent = (rmsg ? rmsg + cleaned + " · " : "") + `history stored in ${s.database || "?"}`;
   renderCanary(s.canary);
-  $("hist").innerHTML = s.history.map(h=>`<tr><td class="mono">${esc(h.version)}</td><td style="color:var(--muted)">${esc(h.strategy)}</td>
+  $("hist").innerHTML = s.history.map(h=>`<tr class="clickable" data-id="${h.id}"><td class="mono" style="color:var(--muted)">${h.id}</td><td class="mono">${esc(h.version)}</td><td style="color:var(--muted)">${esc(h.strategy)}</td>
     <td><span class="badge s-${h.status}">${esc(h.status)}</span></td>
     <td style="color:var(--muted)">${esc(h.note||"")}</td></tr>`).join("");
+  document.querySelectorAll("#hist tr").forEach(tr => tr.onclick = () => { location.hash = "deploy=" + tr.dataset.id; });
   renderReleases(s.releases || []);
   renderSmoke(s.smoke);
   $("feed").innerHTML = s.events.map(e=>{
@@ -160,7 +182,7 @@ function renderReleases(rows) {
     const act = r.current ? `<span class="cur">SERVING</span>`
       : r.available ? `<button class="b-rb" data-id="${r.id}" data-ver="${esc(r.version)}" ${busy?"disabled":""}>Roll back here</button>`
       : `<span class="sub">files pruned</span>`;
-    return `<tr><td class="mono" style="color:var(--muted)">${r.id}</td><td class="mono">${esc(r.version)}</td>
+    return `<tr><td class="mono"><a href="#deploy=${r.id}" style="color:var(--muted)">${r.id}</a></td><td class="mono">${esc(r.version)}</td>
       <td style="color:var(--muted)">${code}</td><td>${act}</td></tr>`;
   }).join("") : `<tr><td colspan="4" class="sub">no successful releases yet</td></tr>`;
   document.querySelectorAll("#rels button").forEach(b => b.onclick = () => {
@@ -265,6 +287,59 @@ async function canaryCmd(action) {
 $("promote").onclick = () => canaryCmd("promote");
 $("abort").onclick = () => canaryCmd("abort");
 $("crash").onclick = () => act("/api/crash", null, "crashing a replica…");
+
+// ── Deploy report (#deploy=N) ──────────────────────────────────────────
+const evClass = (e) => {
+  const m = e.message;
+  return e.kind==="heal" || e.kind==="restore" ? "heal"
+    : /^traffic through/.test(m) ? (/ 0 failed$/.test(m) ? "ok" : "rb")
+    : (/rolled back|FAILED|failed/.test(m) ? "rb" : (/succeeded|healthy|passed/.test(m) ? "ok" : ""));
+};
+function renderChanges(rep) {
+  if (!rep.previous) { $("rchgtitle").textContent = "What changed"; return `<div class="sub">first release: nothing to compare with</div>`; }
+  $("rchgtitle").textContent = `What changed since #${rep.previous.id} (${rep.previous.version})`;
+  const spec = rep.changes.spec, files = rep.changes.files, out = [];
+  if (!spec.length) out.push(`<div class="sub">config: no changes</div>`);
+  for (const c of spec) {
+    const val = c.hidden ? `<span class="sub">${c.change} (value hidden)</span>`
+      : c.change === "changed" ? `${esc(c.from)} → ${esc(c.to)}`
+      : `<span class="f-${c.change}">${c.change}</span> ${esc(c.to ?? c.from ?? "")}`;
+    out.push(`<div class="chg"><span class="k">${esc(c.field)}</span>: ${val}</div>`);
+  }
+  if (!files.available) out.push(`<div class="sub">code: not compared, ${esc(files.reason)}</div>`);
+  else if (!files.counts.added && !files.counts.removed && !files.counts.changed)
+    out.push(`<div class="sub">code: no file changed (${files.unchanged} files)</div>`);
+  else for (const kind of ["changed","added","removed"]) {
+    for (const f of files[kind]) out.push(`<div class="chg"><span class="f-${kind}">${kind}</span> ${esc(f)}</div>`);
+    const more = files.counts[kind] - files[kind].length;
+    if (more > 0) out.push(`<div class="sub">…and ${more} more ${kind}</div>`);
+  }
+  return out.join("");
+}
+async function openReport(id) {
+  const r = await fetch("/api/deploys/" + id);
+  const rep = await r.json().catch(()=>({}));
+  $("report").style.display = "flex";
+  if (!r.ok) { $("rtitle").textContent = `Deploy #${id}`; $("rsub").textContent = rep.detail || ("request failed: " + r.status);
+    $("rnote").innerHTML = $("rchg").innerHTML = $("rtl").innerHTML = ""; return; }
+  const d = rep.deploy;
+  $("rtitle").innerHTML = `#${d.id} <span class="mono">${esc(d.version)}</span> <span class="badge s-${esc(d.status)}">${esc(d.status)}</span>`;
+  $("rsub").textContent = `${d.strategy} · started ${new Date(d.started_at).toLocaleString()}`
+    + (rep.duration_s != null ? ` · took ${rep.duration_s.toFixed(1)} s` : "");
+  $("rnote").innerHTML = d.note ? `<b>Result:</b> ${esc(d.note)}` : "";
+  $("rchg").innerHTML = renderChanges(rep);
+  $("rtl").innerHTML = rep.timeline.length ? rep.timeline.map(e => `<div class="ev ${evClass(e)}">
+    <span class="at">${e.at_s == null ? "" : "+" + e.at_s.toFixed(1) + "s"}</span><span class="m">${esc(e.message)}</span></div>`).join("")
+    : `<div class="sub">no events recorded</div>`;
+}
+function routeReport() {
+  const m = /^#deploy=(\d+)$/.exec(location.hash);
+  if (m) openReport(m[1]); else $("report").style.display = "none";
+}
+$("rclose").onclick = () => { history.replaceState(null, "", location.pathname); routeReport(); };
+$("report").onclick = (e) => { if (e.target.id === "report") $("rclose").onclick(); };
+window.addEventListener("hashchange", routeReport);
+routeReport();
 
 refresh();
 setInterval(refresh, 1000);

@@ -6,6 +6,7 @@
     python -m app deploy --bundle DIR --url U # upload DIR's code to a remote deployer
     python -m app canary promote|abort       # finish a running canary now
     python -m app releases                   # successful releases you can go back to
+    python -m app report N                   # deploy #N: what changed, timeline, result
     python -m app rollback [--to V | --id N] # start an earlier release again, exactly
     python -m app validate deploy.yaml       # check a spec file without deploying
     python -m app smoke deploy.yaml --url U  # run its smoke checks against a running app
@@ -128,6 +129,29 @@ def _releases(args) -> int:
     return 0
 
 
+def _report(args) -> int:
+    import httpx
+
+    from .config import cfg
+    from .report import render_text
+    url = args.url or f"http://{cfg.api_host}:{cfg.api_port}"
+    try:
+        r = httpx.get(f"{url}/api/deploys/{args.id}", timeout=30)
+    except httpx.HTTPError as e:
+        print(f"cannot reach control plane at {url}: {e}", file=sys.stderr)
+        return 2
+    if r.status_code != 200:
+        try:
+            detail = r.json().get("detail", r.text)
+        except ValueError:
+            detail = r.text
+        print(f"report failed ({r.status_code}): {detail}", file=sys.stderr)
+        return 2
+    data = r.json()
+    print(json.dumps(data, indent=2, default=str) if args.json else render_text(data))
+    return 0
+
+
 def _rollback(args) -> int:
     import httpx
 
@@ -230,6 +254,11 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("releases", help="list successful releases you can roll back to")
     r.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
     r.add_argument("--limit", type=int, default=20)
+    rp = sub.add_parser("report", help="one deploy: what changed since the release before it, "
+                                       "its timeline and its result")
+    rp.add_argument("id", type=int, help="deployment id (from the dashboard or `releases`)")
+    rp.add_argument("--url", help="control plane URL (default from API_HOST/API_PORT)")
+    rp.add_argument("--json", action="store_true", help="print the raw report as JSON")
     b = sub.add_parser("rollback", help="start an earlier successful release again")
     who = b.add_mutually_exclusive_group()
     who.add_argument("--to", metavar="VERSION", help="newest successful release of this version")
@@ -258,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         return _releases(args)
     if args.cmd == "rollback":
         return _rollback(args)
+    if args.cmd == "report":
+        return _report(args)
     if args.cmd == "validate":
         return _validate(args.spec)
     if args.cmd == "smoke":
