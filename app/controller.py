@@ -37,13 +37,21 @@ port, pid, argv per replica). ``restore()`` runs when the control plane starts:
 replicas that are still running and provably ours are adopted without a restart;
 if some or all are gone, the last good version is redeployed with the normal
 readiness -> smoke -> switch safety, while any adopted replicas keep serving.
+
+Crash-safe rollouts: replicas run in their own session, so they outlive a control plane
+that is killed. Every replica is therefore written to ``started_replicas`` the moment it
+is started and removed once it is switched in or stopped. Rows still there at boot
+belong to a deploy that a crash cut off (for example canary replicas that were taking
+10% of users); ``restore()`` stops those processes, after proving they are ours, and
+records what it stopped on that deploy's timeline. Without this they kept running
+forever, holding memory and ports, invisible to the dashboard.
 """
 from __future__ import annotations
 
 import threading
 import time
 
-from .pod import Pod, port_is_free
+from .pod import Pod, port_is_free, stop_leftover
 from .proxy import TrafficStats, quantile
 from .spec import Canary
 
@@ -52,7 +60,8 @@ class Controller:
     def __init__(self, factory, store, replicas: int = 3, base_port: int = 9200,
                  readiness_timeout: float = 8, readiness_interval: float = 0.3,
                  smoke_attempts: int = 3, drain_seconds: float = 0.0, adopter=None,
-                 stats: TrafficStats | None = None, canary_interval: float = 0.25):
+                 stats: TrafficStats | None = None, canary_interval: float = 0.25,
+                 reaper=stop_leftover):
         self.factory = factory
         self.store = store
         self.replicas = replicas
@@ -65,6 +74,9 @@ class Controller:
         # Per-replica request/error counters written by the traffic proxy.
         self.stats = stats
         self.canary_interval = canary_interval
+        # reaper(record, keep_pids) -> "stopped" | "gone" | "skipped": stops a replica a
+        # crashed run left behind (see restore()).
+        self.reaper = reaper
 
         self.current_version: str | None = None
         self.current_flags: tuple[bool, bool] = (False, False)
@@ -119,6 +131,23 @@ class Controller:
         except Exception:  # noqa: BLE001  (bookkeeping must never break a switch)
             pass
 
+    def _start_pod(self, factory, dep_id, version, flags) -> Pod:
+        """Start one replica and record it before anything else can go wrong, so a crash
+        at any later point leaves a row that the next boot uses to stop it."""
+        pod = factory(version, self._alloc_port(), *flags)
+        try:
+            self.store.record_started(dep_id, version, pod.port, getattr(pod, "pid", None),
+                                      list(getattr(pod, "argv", []) or []))
+        except Exception:  # noqa: BLE001  (bookkeeping must never break a rollout)
+            pass
+        return pod
+
+    def _untrack(self, pods) -> None:
+        try:
+            self.store.forget_started([p.port for p in pods])
+        except Exception:  # noqa: BLE001
+            pass
+
     def _wait_ready(self, pod: Pod) -> bool:
         deadline = time.time() + self.readiness_timeout
         while time.time() < deadline:
@@ -162,6 +191,25 @@ class Controller:
         want = replicas or self.replicas
         if canary is not None:
             strategy = "canary"
+        new_pods: list[Pod] = []
+        try:
+            return self._deploy(version, broken_health, broken_work, strategy, factory, want,
+                                canary, release, new_pods)
+        finally:
+            # Whatever happened (success, rollback, or an exception half way), no replica
+            # this deploy started may keep running unless it is now serving.
+            with self.lock:
+                serving = {id(p) for p in self.pods}
+            for p in new_pods:
+                if id(p) not in serving:
+                    try:
+                        p.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._untrack(new_pods)
+
+    def _deploy(self, version, broken_health, broken_work, strategy, factory, want, canary,
+                release, new_pods: list[Pod]) -> dict:
         with self.deploy_lock:
             with self.lock:
                 dep_id = self.store.start_deploy(version, strategy)
@@ -170,19 +218,17 @@ class Controller:
                     if release.get("source"):          # e.g. "code uploaded: 4 files ..."
                         self.store.event(dep_id, release["source"], kind="release")
                 self.store.event(dep_id, f"rolling out {version} ({want} replicas)")
-                new_pods: list[Pod] = []
 
                 # 1) Roll out new pods one at a time, gated on readiness. Old pods keep
                 #    serving throughout, so a failed rollout means zero downtime.
                 for slot in range(want):
-                    pod = factory(version, self._alloc_port(), broken_health, broken_work)
+                    pod = self._start_pod(factory, dep_id, version, (broken_health, broken_work))
+                    new_pods.append(pod)        # from now on deploy() cleans it up if needed
                     if not self._wait_ready(pod):
-                        pod.stop()
                         for p in new_pods:
                             p.stop()
                         self.store.event(dep_id, f"readiness probe FAILED on replica {slot + 1} — rolling back")
                         return self._rolled_back(dep_id, "readiness probe failed")
-                    new_pods.append(pod)
                     self.store.event(dep_id, f"replica {slot + 1}/{want} ready")
 
                 # 2) Post-deploy smoke test on the critical path.
@@ -223,6 +269,15 @@ class Controller:
             #    replicas drain in-flight requests, then retire them.
             with self.lock:
                 old_pods = self.pods
+                # Old replicas leave the recorded live set now but still run while they
+                # drain: track them, so a crash in that window cannot orphan them either.
+                for p in old_pods:
+                    try:
+                        self.store.record_started(dep_id, p.version, p.port,
+                                                  getattr(p, "pid", None),
+                                                  list(getattr(p, "argv", []) or []))
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.pods = new_pods
                 self._publish()
                 self._split = ((), 0)
@@ -239,6 +294,7 @@ class Controller:
                     except Exception:  # noqa: BLE001
                         pass
                 self._forget(old_pods)
+                self._untrack(old_pods)
                 self.store.event(dep_id, f"{version} healthy — deploy succeeded")
                 return {**self.store.finish_deploy(dep_id, "deployed", note), **extra}
 
@@ -387,9 +443,11 @@ class Controller:
         if interrupted:
             self.store.event(None, f"{interrupted} deploy(s) were interrupted by a restart",
                              kind="restore")
+        cleaned = self.stop_leftovers()
+        extra = {"cleaned": cleaned} if cleaned else {}
         last = self.store.last_deployed()
         if not last:
-            return {"action": "none"}
+            return {"action": "none", **extra}
         version = last["version"]
         records = [r for r in self.store.live() if r["version"] == version]
         pinned = (resolve(last) if resolve else None) or {}
@@ -417,7 +475,7 @@ class Controller:
             self.store.event(last["id"], f"control plane restarted: adopted {len(adopted)} "
                              f"running replica(s) of {version}, no restart needed",
                              kind="restore")
-            return {"action": "adopted", "version": version, "replicas": len(adopted)}
+            return {"action": "adopted", "version": version, "replicas": len(adopted), **extra}
 
         why = (f"only {len(adopted)} of {self.replicas} replica(s) still running"
                if adopted else "no replicas still running")
@@ -426,8 +484,54 @@ class Controller:
         result = self.deploy(version, strategy="restore", factory=pinned.get("factory"),
                              replicas=pinned.get("replicas"), release=pinned.get("release"))
         if result["status"] == "deployed":
-            return {"action": "redeployed", "version": version, "deploy_id": result["id"]}
-        return {"action": "failed", "version": version, "note": result.get("note")}
+            return {"action": "redeployed", "version": version, "deploy_id": result["id"],
+                    **extra}
+        return {"action": "failed", "version": version, "note": result.get("note"), **extra}
+
+    def stop_leftovers(self) -> int:
+        """Stop replicas a crashed run started but never switched in (a cut-off rollout or
+        canary, or a self-healing replacement). Replicas recorded as serving are never
+        touched: they are adopted. Returns how many processes were stopped, and writes
+        one line per cut-off deploy, on that deploy's own timeline."""
+        try:
+            rows = self.store.started()
+            live = self.store.live()
+        except Exception:  # noqa: BLE001
+            return 0
+        if not rows:
+            return 0
+        keep = {r["pid"] for r in live if r.get("pid")}
+        keep_ports = {r["port"] for r in live}
+        by_deploy: dict = {}
+        for r in rows:
+            if r["port"] in keep_ports and r.get("pid") in keep:
+                continue
+            outcome = self.reaper(r, keep) if self.reaper else "skipped"
+            by_deploy.setdefault(r.get("deploy_id"), []).append((r, outcome))
+        stopped = 0
+        for dep_id, items in by_deploy.items():
+            done = [r for r, o in items if o == "stopped"]
+            gone = [r for r, o in items if o == "gone"]
+            left = [r for r, o in items if o == "skipped" and r.get("pid")]
+            stopped += len(done)
+            versions = sorted({r["version"] for r, _ in items})
+            parts = []
+            if done:
+                parts.append(f"stopped {len(done)} leftover replica(s) "
+                             f"(port {', '.join(str(r['port']) for r in done)})")
+            if gone:
+                parts.append(f"{len(gone)} had already exited")
+            if left:
+                parts.append(f"left {len(left)} alone: pid {', '.join(str(r['pid']) for r in left)} "
+                             "is no longer provably ours")
+            if not parts:
+                continue
+            what = "a self-healing restart" if dep_id is None else "this deploy"
+            self.store.event(dep_id, f"control plane restarted during {what} of "
+                                     f"{', '.join(versions)}: " + "; ".join(parts) +
+                                     "; users stay on the last good version", kind="restore")
+        self.store.forget_started([r["port"] for r in rows])
+        return stopped
 
     # ── Self-healing: replace pods that die at runtime ─────────────────────
     def monitor_once(self) -> int:
@@ -448,11 +552,12 @@ class Controller:
                 except Exception:  # noqa: BLE001
                     pass
                 self._forget([pod])
-                new = self.factory(pod.version, self._alloc_port(), *self.current_flags)
+                new = self._start_pod(self.factory, None, pod.version, self.current_flags)
                 self._wait_ready(new)
                 self.pods[i] = new
                 healed += 1
             self._publish()
+            self._untrack([self.pods[i] for i in dead])
             return healed
 
     def status(self) -> dict:

@@ -186,6 +186,50 @@ def adopt(spec: Spec, record: dict) -> AdoptedPod | None:
     return pod if pod.ready() else None
 
 
+def _env_port(pid: int) -> str | None:
+    """The PORT variable a process was started with (Linux /proc). None if unreadable."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    for item in raw.split(b"\0"):
+        if item.startswith(b"PORT="):
+            return item[5:].decode(errors="replace")
+    return None
+
+
+def stop_leftover(record: dict, keep_pids: set[int] = frozenset()) -> str:
+    """Stop a replica that a previous run of the control plane started but never
+    switched in or stopped (it died mid-deploy). Returns what happened:
+
+      "stopped"  - it was still running, provably ours, and is now gone
+      "gone"     - it had already exited
+      "skipped"  - not provably ours (pid reused by something else, or now serving):
+                   left alone, because killing a stranger is worse than a leak
+
+    "Provably ours" means the same three facts ``adopt`` relies on, minus the health
+    check (a hung leftover must still be stopped): the pid is alive, its argv is the one
+    we started, and it was started with PORT set to the recorded port."""
+    pid, argv, port = record.get("pid"), record.get("argv") or [], record.get("port")
+    if not pid or not argv:
+        return "skipped"
+    if not _pid_alive(pid):
+        return "gone"
+    if pid in keep_pids or _cmdline(pid) != argv or _env_port(pid) != str(port):
+        return "skipped"
+    for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return "stopped"
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if not _pid_alive(pid):
+                return "stopped"
+            time.sleep(0.05)
+    return "skipped"
+
+
 def port_is_free(port: int, host: str = "127.0.0.1") -> bool:
     """True if nothing is listening on ``port``. Used before handing a port to a new
     replica: if a leftover process still holds it, the new replica would fail to

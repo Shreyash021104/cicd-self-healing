@@ -11,7 +11,8 @@ Renaming is an open decision for Shreyash (see Open decisions).
 **Pitch:** Zero-downtime deploys for any HTTP app on one machine: a readiness gate, smoke
 checks that test real user actions (method, body, JSON fields, text, time) and explain
 failures, canary releases judged on real error rates, automatic rollback,
-one-command rollback to any recent release, a canary gate on errors and p95 latency,
+one-command rollback to any recent release, clean recovery from a deployer crash mid-deploy,
+a per-deploy report of what changed, a canary gate on errors and p95 latency,
 self-healing, Prometheus metrics, and a GitHub Action that deploys
 on every push, with a dashboard that shows the number of failed requests (it should be 0).
 
@@ -51,38 +52,39 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 
 ## Executive status
 
-| Seat | Status (2026-12-17 14:10) | Top risk |
+| Seat | Status (2026-12-18 06:10) | Top risk |
 |---|---|---|
-| CEO | Smoke checks now test real user actions; every gate explains itself | No users yet; name conflict |
-| CPO | Failures name check, replica and value; `smoke --url` CLI; dashboard panel | No per-deploy detail page yet |
-| CTO | 159 tests on SQLite and Postgres; unknown check keys rejected | Orphaned canary replicas after a crash not yet investigated |
-| CISO | Check headers read `${VAR}` from env, never logged; `/api/smoke` needs the token | Private vulnerability reporting still off |
-| COO | CODE_OF_CONDUCT added; no new dependencies | `@main` moves: no tagged release to pin |
-| CMO | Comparison now includes Dokku and Coolify checks, quoted from docs | Launch blocked on name and release |
-| CFO | A check costs about 11 to 20 ms per replica (measured locally) | POST checks create records per replica per attempt |
-| GC | No new dependencies; Code of Conduct written for this project | "Helm" is a CNCF project name in the same field |
+| CEO | Crash mid-deploy now leaves nothing behind; every deploy has a report | No users yet; name conflict |
+| CPO | Report: config and file changes since the previous release, timed steps | Smoke checks cannot chain requests yet |
+| CTO | 174 tests on SQLite and Postgres; real kill -9 repro is a test | Ctrl+C during a long canary waits for it to finish |
+| CISO | Report hides env, check headers and bodies; cleanup proves ownership first | Private vulnerability reporting still off |
+| COO | No new dependencies; CI unchanged | `@main` moves: no tagged release to pin |
+| CMO | README and LAUNCH.md updated with the repro numbers | Launch blocked on name and release |
+| CFO | Leaked replicas (18.8 MB each for hello) now stopped; report diff 147 ms on 100 MB | Rolled-back release folders still cost disk until pruned |
+| GC | No new dependencies; Kubernetes and Kamal ideas cited, not copied | "Helm" is a CNCF project name in the same field |
 
 ## Roadmap (priority order)
 
-1. [ ] Reproduce and fix canary replicas left by a deployer that died mid-canary. (CTO) Next if reproduced.
-2. [ ] Per-deploy detail page: events, traffic numbers, smoke results, canary p95 and the spec diff against the previous release. (CPO)
-3. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
-4. [ ] Grafana dashboard JSON for `/metrics` with deploy annotations. (CMO/CTO)
-5. [ ] Per-path latency rules in the canary (for example only `/api/*`). (CTO)
-6. [ ] Smoke checks that read a value from one answer and use it in the next (create, then fetch). (CPO)
+1. [ ] Smoke checks that read a value from one answer and use it in the next (create, then fetch). (CPO)
+2. [ ] Per-path latency rules in the canary (for example only `/api/*`). (CTO)
+3. [ ] Ctrl+C during a long canary: abort it (back to stable) instead of waiting for it to finish. (CTO)
+4. [ ] Preview the server-side requirements of an upload: `validate --bundle` that dry-runs extraction and the spec. (CPO)
+5. [ ] Grafana dashboard JSON for `/metrics` with deploy annotations. (CMO/CTO)
+6. [ ] Line-level code diff in the deploy report for small text files. (CPO)
 7. [ ] Contributor kit: 3-5 good first issues (templates and CODE_OF_CONDUCT done). (COO/CMO)
 8. [ ] First tagged release v1.1.0 from CHANGELOG. (COO)
 9. [ ] Multi-runtime images (Node, Go) or docs for building FROM the deployer image. (COO)
 10. [ ] Research DevOps/SRE awesome-lists and verify awesome-selfhosted criteria. (CMO)
-11. [x] Smoke checks that test real user actions: method, headers with env secrets, body, JSON fields, text, time limit, named failures; `smoke --url` CLI; dashboard panel; wrong-answer demo; CODE_OF_CONDUCT. (CPO/CISO/CTO/COO) 2026-12-17 14:10
-12. [x] Canary latency gate (p95 vs stable, slack floor, optional ceiling) + Prometheus `/metrics` + slow-build demo. (CTO/CPO/CMO) 2026-12-16 22:10
-13. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
-14. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
-15. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
-16. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
-17. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
-18. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
-19. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
+11. [x] Crash-safe rollouts (leftover replicas of a cut-off deploy stopped on boot, after proving ownership) + deploy report (config and file changes since the previous release, timed steps; dashboard, API, CLI). (CTO/CPO/CISO) 2026-12-18 06:10
+12. [x] Smoke checks that test real user actions: method, headers with env secrets, body, JSON fields, text, time limit, named failures; `smoke --url` CLI; dashboard panel; wrong-answer demo; CODE_OF_CONDUCT. (CPO/CISO/CTO/COO) 2026-12-17 14:10
+13. [x] Canary latency gate (p95 vs stable, slack floor, optional ceiling) + Prometheus `/metrics` + slow-build demo. (CTO/CPO/CMO) 2026-12-16 22:10
+14. [x] Deploy from GitHub Actions: `action.yml`, `POST /api/deploy/bundle`, job summary and outputs, `deploy --bundle`, CI job running the action. (COO/CTO/CISO) 2026-12-16
+15. [x] Immutable releases + rollback (API, CLI, dashboard); self-healing and restore run the recorded release. (CTO/CPO) 2026-12-15
+16. [x] Canary releases: sticky split, error-rate gate vs stable, promote/abort, dashboard panel; LAUNCH.md drafts; Set-Cookie fix. (CPO/CTO/CMO) 2026-12-14
+17. [x] One-command quick start: SQLite default, `compose.yaml`, deployer image smoke-tested in CI. (COO) 2026-12-10
+18. [x] Restart-safe control plane: adopt or redeploy on boot; port-reuse bug fixed. (CTO) 2026-12-10
+19. [x] Traffic proxy + deploy spec + measured zero downtime. (CTO/CPO) 2026-12-09
+20. [x] SECURITY.md, Dependabot, pip-audit, least-privilege CI token. (CISO) 2026-12-09
 
 ## Launch readiness checklist
 
@@ -146,6 +148,10 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
 - Dokku app.json healthchecks, `content`: "Content to search in http path check output"; keys include `httpHeaders`, `timeout`, `attempts`; no method, body or JSON fields listed: https://dokku.com/docs/appendices/file-formats/app-json/ (read 2026-12-17)
 - Coolify health checks, method "`GET`, `HEAD`, `POST`, or `OPTIONS`", "Expected code", "When **Expected response text** is set, the response body must also contain that text"; no request headers or JSON matching mentioned: https://coolify.io/docs/applications/configuration/health-checks (stored copy, read 2026-12-17)
 - Kubernetes probes, httpGet success is a code from 200 to 399; body checking not described: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/ (read 2026-12-17 via a summary of a truncated page, not verified verbatim)
+- Kubernetes garbage collection, "Owner references tell the control plane which objects are dependent on others"; dependents left behind by a deleted owner are cleaned up (cascading deletion): https://kubernetes.io/docs/concepts/architecture/garbage-collection/ (read 2026-12-18; most of the page via a summary, not verbatim)
+- Kamal prune, "Kamal keeps the last 5 deployed containers and the images they are using." "Pruning deletes all older containers and images.": https://kamal-deploy.org/docs/commands/prune (read 2026-12-18)
+- Kamal issue #403, "mrsk deployments filling up disk without cleaning `overlay2` directory": https://github.com/basecamp/kamal/issues/403 (stored copy 2026-09-27, read 2026-12-18)
+- Two PM2 issues on processes left after the daemon dies (Unitech/pm2 #1036, #5767) could not be fetched on 2026-12-18; not used.
 - Contributor Covenant (linked from CODE_OF_CONDUCT.md, not copied): https://www.contributor-covenant.org/
 - pip-audit result for certifi: PYSEC-2026-4320, run locally 2026-12-09
 
@@ -181,3 +187,8 @@ A real app costs its folder size times `keep` (default 5), minus excluded folder
   checks with method, env-secret headers, body, JSON fields, text and time limits, named
   failure reasons, `smoke --url` and a dashboard panel. CTO wanted orphaned-canary cleanup;
   it is next once reproduced.
+- **2026-12-18 06:10** Eighth meeting ([minutes](meetings/2026-12-18-0610.md)). Reproduced
+  that a `kill -9` mid-canary left the canary processes running forever. Shipped
+  crash-safe rollouts (leftovers stopped on boot after proving ownership) plus a deploy
+  report with config and file changes. CPO first doubted the fix was worth a run; CISO
+  made secret values hidden in the report.

@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import releases
+from . import releases, report
 from .checks import describe, run_check
 from .config import cfg
 from .controller import Controller
@@ -430,12 +430,15 @@ async def deploy_bundle(request: Request, version: str | None = None,
 
 @app.get("/api/deploys/{deploy_id}")
 def deploy_detail(deploy_id: int):
-    """One deploy and its events, oldest first (what the GitHub Action's summary shows)."""
+    """The deploy report: the deploy, its events oldest first (what the GitHub Action's
+    summary shows), a timeline with seconds since start, and what changed in config and
+    code since the release it replaced. Secret-looking config values are never shown."""
     row = _store.get_deploy(deploy_id)
     if not row:
         raise HTTPException(status_code=404, detail=f"no deploy #{deploy_id}")
-    row = {k: v for k, v in row.items() if k != "spec_json"}
-    return jsonable_encoder({"deploy": row, "events": _store.events_for(deploy_id)})
+    events = _store.events_for(deploy_id)
+    previous = _store.previous_release(deploy_id)
+    return jsonable_encoder(report.build(row, events, previous))
 
 
 class RollbackBody(BaseModel):
